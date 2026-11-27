@@ -1,0 +1,11 @@
+# Lean 4 build artifacts
+.lake/
+
+# Rust build artifacts
+rust/target/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/

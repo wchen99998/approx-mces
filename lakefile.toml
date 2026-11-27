@@ -1,0 +1,6 @@
+name = "approx-mces"
+version = "0.1.0"
+defaultTargets = ["ApproxMces"]
+
+[[lean_lib]]
+name = "ApproxMces"
