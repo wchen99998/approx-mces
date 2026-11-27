@@ -56,6 +56,18 @@ def _load_lib() -> ctypes.CDLL:
                 ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64,
             ]
             lib.approx_mces_c.restype = _CMcesResult
+            if hasattr(lib, "approx_mces_ex_c"):
+                lib.approx_mces_ex_c.argtypes = [
+                    ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint16),
+                    ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint16),
+                    ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                    ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64,
+                    ctypes.c_uint32, ctypes.c_uint32,
+                ]
+                lib.approx_mces_ex_c.restype = _CMcesResult
             return lib
     raise FileNotFoundError(
         f"Could not find libapprox_mces.so in {candidates}. "
@@ -135,6 +147,8 @@ def approx_mces(
     eps: float = 0.0,
     max_nodes: int = 256,
     time_limit: Optional[float] = None,
+    root_lift_rounds: Optional[int] = None,
+    node_lift_rounds: Optional[int] = None,
 ) -> ApproxMcesResult:
     """Compute certified approximate (or exact) weighted MCES distance in native Rust.
 
@@ -148,13 +162,33 @@ def approx_mces(
     eps : float
         Stop early once `ub - lb <= eps` (0.0 requests exact optimality up to max_nodes).
     max_nodes : int
-        Maximum best-first frontier nodes to expand (0 = root α-star LAP + primal polish only).
+        Maximum best-first frontier nodes to expand (0 = root lifted α-star LAP + primal polish only).
     time_limit : float | None
         Optional wall-clock timeout in seconds.
+    root_lift_rounds : int | None
+        Optional override for monotone dual-slack lifting rounds at root (default: solver built-in).
+    node_lift_rounds : int | None
+        Optional override for residual dual-slack lifting rounds per popped B&B node.
     """
     t0 = time.perf_counter()
     fm1 = _as_fast_mol(m1)
     fm2 = _as_fast_mol(m2)
+
+    # Audit fix (#8 item 2): handle negative threshold strictly before SMILES shortcut!
+    if threshold is not None and threshold < 0.0:
+        if fm1.smiles == fm2.smiles:
+            return ApproxMcesResult(
+                d_est=0.0, lb=0.0, ub=0.0, gap=0.0, status="below",
+                nodes_expanded=0, root_lb=0.0, root_ub=0.0, pruned_dead=0.0,
+                seconds=time.perf_counter() - t0,
+            )
+        w_sum = (fm1.total_w2 + fm2.total_w2) / 2.0
+        return ApproxMcesResult(
+            d_est=w_sum / 2.0, lb=0.0, ub=w_sum, gap=w_sum, status="below",
+            nodes_expanded=0, root_lb=0.0, root_ub=w_sum, pruned_dead=0.0,
+            seconds=time.perf_counter() - t0,
+        )
+
     if fm1.smiles == fm2.smiles:
         return ApproxMcesResult(
             d_est=0.0, lb=0.0, ub=0.0, gap=0.0, status="exact",
@@ -176,11 +210,22 @@ def approx_mces(
     p_v2 = fm2.v.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if fm2.m else None
     p_w2 = fm2.w2.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if fm2.m else None
 
-    res = _lib().approx_mces_c(
-        fm1.n, p_l1, fm1.m, p_u1, p_v1, p_w1,
-        fm2.n, p_l2, fm2.m, p_u2, p_v2, p_w2,
-        thr_2, eps_2, int(max_nodes), tl_ms,
-    )
+    lib = _lib()
+    if root_lift_rounds is not None or node_lift_rounds is not None:
+        rl = 6 if root_lift_rounds is None else max(0, int(root_lift_rounds))
+        nl = 2 if node_lift_rounds is None else max(0, int(node_lift_rounds))
+        res = lib.approx_mces_ex_c(
+            fm1.n, p_l1, fm1.m, p_u1, p_v1, p_w1,
+            fm2.n, p_l2, fm2.m, p_u2, p_v2, p_w2,
+            thr_2, eps_2, int(max_nodes), tl_ms,
+            rl, nl,
+        )
+    else:
+        res = lib.approx_mces_c(
+            fm1.n, p_l1, fm1.m, p_u1, p_v1, p_w1,
+            fm2.n, p_l2, fm2.m, p_u2, p_v2, p_w2,
+            thr_2, eps_2, int(max_nodes), tl_ms,
+        )
     dt = time.perf_counter() - t0
     lb = res.lb_2 / 2.0
     ub = res.ub_2 / 2.0
