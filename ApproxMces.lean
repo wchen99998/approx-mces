@@ -3,3 +3,5 @@ import ApproxMces.ExactReduction
 import ApproxMces.LocalFrameBound
 import ApproxMces.ConvergentHierarchy
 import ApproxMces.ExactArithmetic
+import ApproxMces.DualBounds
+import ApproxMces.EquivAndBounds
