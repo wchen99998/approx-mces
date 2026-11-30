@@ -123,3 +123,7 @@ cd rust && cargo test --release
 # Verify all 73 Lean 4 headline theorems and kernel axioms
 lake clean && lake build && lake env lean VerifyAxioms.lean
 ```
+
+## License
+
+Licensed under the [GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE).
