@@ -1,64 +1,125 @@
-# Approx-MCES: Formally Verified Provably Convergent Approximation for Weighted MCES Distance
+# Approx-MCES
 
-A zero-dependency Lean 4 (`v4.36.0`) formalization adapting the four architectural pillars of [`tautomer-pub`](/workspace/tautomer-pub) (exact static factorization, separation-logic local-frame invariance, order-invariant worklist certification with symmetry quotients, and bit-exact integer/SIMD primitives) to **weighted Maximum Common Edge Subgraph (MCES) distance** (Myopic-MCES / Kretschmer et al.).
+Fast, certified approximate (and anytime-exact) solver for **weighted Maximum Common Edge Subgraph (MCES) distance** and **Bond-Johnson MCES similarity**, compatible with `myopic-mces 1.2.2` (Kretschmer et al.).
 
-## Key Proposals & Mathematical Guarantees
+It runs as a zero-dependency native Rust library called from Python, with its soundness, monotonicity, and ILP-equivalence guarantees formally verified in Lean 4.
 
-1. **Exact Static Reduction, Component Factorization & Cut-Budget Stability (`ApproxMces/ExactReduction.lean`)**
-   - **Exact Unmatchable-Edge Pruning** (`unmatchable_edge_pruning`): Deleting bonds whose unordered endpoint element pair does not exist in the partner molecule shifts `mcesDist` by their exact weight sum with zero error.
-   - **Exact Isolated-Vertex Elimination** (`isolated_vertex_elimination`): Dropping degree-0 atoms leaves `mcesDist` strictly invariant.
-   - **Exact Label-Disjoint Component Factorization** (`label_disjoint_factorization`): On label-disjoint block graphs $A_1 \sqcup B_1$ and $A_2 \sqcup B_2$, `mcesDist` factorizes strictly additively ($d(A_1 \sqcup B_1, A_2 \sqcup B_2) = d(A_1, A_2) + d(B_1, B_2)$).
-   - **Exact Edge-Cut Lipschitz Stability Sandwich** (`edge_cut_lipschitz_sandwich`): Deleting any edge cut-set $(B_1, B_2)$ with weight $\Delta = w(B_1) + w(B_2)$ perturbs `mcesDist` by at most $\Delta$ in either direction, converging to exactness as $\Delta \to 0$.
-   - **Fragment-Stitching Upper Bound with Cross-Edge Recovery** (`fragment_stitching_upper_bound`): Stitching local fragment bijections produces a valid global bijection that recovers matched bridge bonds across cuts.
+## Method Overview
 
-2. **Generalized $\alpha$-Split Star Bounds & Separation-Logic Conditional Local-Frame Bounds (`ApproxMces/LocalFrameBound.lean`)**
-   - **Exact $\alpha$-Splitting Identity** (`alpha_star_splitting_identity`): Any label-pair split $\alpha(a, b) + \alpha(b, a) = K$ yields an exact star decomposition $2 \cdot \mathrm{globalStarCost}(\alpha, \pi) = K \cdot \mathrm{twoCost}(\pi)$, generalizing Kretschmer's symmetric `bound2` ($K=2, \alpha \equiv 1$) to heteroatom-concentrated splits (`SplitWeight.byHeavyAtom`) that charge 100% of hetero-bond costs to rarer heteroatoms.
-   - **Strict Dominance Chain** (`degBound_le_symmStarBound`, `alphaStarBound_le_mces`): $\text{bound1} \le \text{bound2} \le \sup_\alpha L_{\mathrm{star}}(\alpha) \le d_{\mathrm{MCES}}$.
-   - **Conditional Local-Frame Bound** (`condLowerBound_sound`, `condUpperBound_sound`): Given committed anchor state $\rho$, boundary edges enter the residual Linear Assignment Problem (LAP) at full weight (no $1/2$ dilution), while free-free edges use the residual $\alpha$-star bound—producing **both** a certified lower bound and a stitched primal upper bound from a single LAP.
-   - **Exact Single-Vertex Monotonicity & Completion Exactness** (`condLowerBound_monotone_map`, `condLowerBound_monotone_unmap`, `condLowerBound_exact_of_complete`): Committing any free vertex $u^* \mapsto v^*$ or $u^* \mapsto \bot$ never decreases `condLowerBoundK`, and full commitment hits exact $K \cdot \mathrm{twoCost}(\rho)$.
-   - **Separation-Logic Local-Frame Matrix Invariance** (`local_frame_matrix_invariance`): Committing $u^* \mapsto v^*$ leaves both boundary and residual-star LAP matrix entries bit-for-bit invariant for every $(x, y)$ not adjacent to $(u^*, v^*)$, limiting updates to at most $\deg(u^*) + \deg(v^*) \le 8$ rows/columns ($O(n^2)$ warm-started LAP updates instead of $O(n^3)$).
+Instead of solving a full MILP from scratch, `approx-mces` maintains a **provably valid interval** $[\text{LB}, \text{UB}]$ containing the true weighted MCES distance $d_{\text{MCES}}$ at every step:
 
-3. **Monotone Convergent Approximation Hierarchy, Anytime Certification & Symmetry Quotient (`ApproxMces/ConvergentHierarchy.lean`)**
-   - **Order-Invariant Frontier Soundness & Monotonicity** (`frontier_inv_step`, `frontier_monotone_step`, `frontier_global_sandwich`): Expanding any active node in any pop order with exact bound pruning monotonically tightens $L_t \le L_{t+1} \le K \cdot d_{\mathrm{MCES}} \le K \cdot U_{t+1} \le K \cdot U_t$.
-   - **Provable Finite Exact Convergence** (`level_hierarchy_monotone`, `finite_exact_convergence`): The depth-$k$ hierarchy monotonically tightens around $d_{\mathrm{MCES}}$ and converges to exact equality $L_{n_1} = K \cdot d_{\mathrm{MCES}} = K \cdot U_{n_1}$ at $k = n_1$.
-   - **Instant Zero-Gap, Anytime $\varepsilon$-Approximation & Myopic-Threshold Certification** (`zero_gap_instant_exact`, `anytime_epsilon_certificate`, `myopic_threshold_sound`).
-   - **Exact Automorphism / Terminal-Sibling Orbit Quotient** (`automorphism_orbit_pruning`): Pruning all but one representative per $\mathrm{Aut}_\rho(G_2)$-orbit is 100% lossless.
+1. **Exact pre-reduction**: Unmatchable bonds (whose endpoint element pair does not appear in the partner molecule) and isolated atoms are removed up front with an exact shift to the distance.
+2. **Tight neighborhood lower bounds**: Free atoms are matched by element via linear assignment (LAP) using local bond-star costs, then tightened across multi-hop neighborhoods via monotone dual-slack lifting.
+3. **Fast primal upper bounds**: Valid atom bijections are constructed and polished using dual-seeded matching, ring-aware BFS region growing, and local swap search to quickly obtain tight upper bounds.
+4. **Anytime branch-and-bound**: A best-first search anchors atoms one at a time, using warm-started incremental LAP updates, $O(1)$ reduced-cost pruning, and symmetry pruning of equivalent terminal leaves. Increasing the node budget monotonically shrinks $[\text{LB}, \text{UB}]$ until either $\text{LB} = \text{UB}$ (`"exact"`) or $\text{LB} > \text{threshold}$ (`"below"`, early rejection).
+5. **Exact integer arithmetic & formal guarantees**: Bond weights $\{1.0, 1.5, 2.0, 3.0\}$ are doubled to exact integers $\{2, 3, 4, 6\}$ to avoid floating-point drift. All bounding, pruning, and convergence properties are verified in Lean 4 (`ApproxMces/`).
 
-4. **Doubled-Integer Grid, 1D Sorting Rearrangement Optimality & Bitvector Primitives (`ApproxMces/ExactArithmetic.lean`)**
-   - **Exact Half-Integer Doubling** (`doubledWeight_bounds`, `bond_johnson_num_antitone`): RDKit weights $\{1.0, 1.5, 2.0, 3.0\} \mapsto \{2, 3, 4, 6\} \subset \mathbb{N}$ eliminate floating-point drift.
-   - **Hardy–Littlewood–Pólya 1D $\ell_1$ Rearrangement Optimality** (`rearrangement_l1_optimal`, `rearrangement_l1_optimal_desc`): Certifies $O(d \log d)$ sorting for optimal 1D star matching.
-   - **Bit-Exact `BitVec 64` / `BitVec 8` Primitives** (`bitvec64_edge_compat_iff`, `bitvec64_frame_skip_iff`, `bitvec8_simd_bond_exact`).
+## Installation (`uv`)
 
-## Reproducing the Lean 4 Build & Kernel Axiom Audit
+Requires [`uv`](https://docs.astral.sh/uv/) and a Rust toolchain (`cargo` / `rustc`, installable via [rustup.rs](https://rustup.rs)).
+
+Install directly from GitHub:
 
 ```bash
-lake clean && lake build && lake env lean VerifyAxioms.lean
+uv pip install git+https://github.com/wchen99998/approx-mces.git
 ```
 
-All **132 theorems** across 5 zero-dependency modules (**46 headline theorems** audited in `VerifyAxioms.lean`) compile with zero errors, zero warnings, zero `sorryAx`, zero custom axioms, and zero compiler-trust escapes.
-
-## Native Rust Prototype & Python Bindings
-
-Build the zero-dependency Rust shared library (`libapprox_mces.so`) and run unit tests:
+Or add it as a dependency to an existing `uv` project:
 
 ```bash
-cd rust && RUSTFLAGS="-C target-cpu=native" cargo test --release && RUSTFLAGS="-C target-cpu=native" cargo build --release
+uv add git+https://github.com/wchen99998/approx-mces.git
 ```
 
-Invoke from Python (using `python/approx_mces/__init__.py` via `ctypes`):
+For a local checkout (standard or editable):
+
+```bash
+uv pip install .
+# or editable:
+uv pip install -e .
+```
+
+To enable host-specific CPU optimizations (e.g., AVX2/AVX-512) during build:
+
+```bash
+RUSTFLAGS="-C target-cpu=native" uv pip install .
+```
+
+## Usage
+
+### Weighted MCES Distance
 
 ```python
-import sys
-sys.path.insert(0, "/workspace/approx-mces/python")
-from approx_mces import approx_mces, approx_mces_j
+from approx_mces import approx_mces
 
-r = approx_mces("CCO", "CC=O", max_nodes=128)
-print(r.d_est, r.lb, r.ub, r.status)  # 1.0 1.0 1.0 exact
+res = approx_mces("CCO", "CC=O", max_nodes=128)
+print(res.d_est)          # Point estimate: (lb + ub) / 2 (exact when status == "exact")
+print(res.lb, res.ub)     # Certified interval: lb <= d_exact <= ub
+print(res.gap)            # ub - lb (0.0 when proven exact)
+print(res.status)         # "exact", "below", or "approx"
 ```
 
-Run the soundness and performance benchmark against `myopic-mces 1.2.2` (HiGHS MILP):
+### Batch / Pairwise Queries with `FastMol`
+
+Pre-parse molecules once with `FastMol` to avoid repeated RDKit parsing overhead:
+
+```python
+from approx_mces import FastMol, approx_mces
+
+m1 = FastMol("c1ccccc1O")
+m2 = FastMol("c1ccccc1N")
+res = approx_mces(m1, m2, max_nodes=256)
+```
+
+### Similarity Screening (`approx_mces_j`)
+
+Drop-in certified analogue of `myopic-mces` Bond-Johnson similarity screening. Pairs provably below `j_min` are rejected early with `status == "below"`:
+
+```python
+from approx_mces import approx_mces_j
+
+d_est, j_est, j_min_cert, j_max_cert, status, nodes, seconds = approx_mces_j(
+    "c1ccccc1O",
+    "c1ccccc1N",
+    j_min=0.70,
+    max_nodes=256,
+)
+# Guaranteed: j_min_cert <= j_exact <= j_max_cert
+```
+
+### Key Parameters & Status Values
+
+| Parameter | Default | Description |
+|---|---:|---|
+| `max_nodes` | `256` | Maximum branch-and-bound nodes (`0` = root lifted bound + primal polish only). |
+| `threshold` | `None` | Distance cutoff; stops immediately with `"below"` once `lb > threshold`. |
+| `eps` | `0.0` | Early-stop target for certified gap `ub - lb <= eps`. |
+| `time_limit` | `None` | Optional wall-clock limit in seconds. |
+
+Status values returned in `res.status` / `approx_mces_j`:
+- **`"exact"`**: Proven exact (`lb == ub == d_exact`).
+- **`"below"`**: Proven below the similarity cutoff (`lb > threshold` / `j_exact < j_min`); stopped early.
+- **`"approx"`**: Budget reached before exact/below certification; true distance is guaranteed inside `[lb, ub]`.
+
+## Performance Snapshot
+
+On 109 exact stratified real molecular pairs (vs exact `myopic-mces 1.2.2` / HiGHS MILP, mean `1,253 ms`):
+
+| Mode | Mean Time | Speedup vs HiGHS | Mean Gap (`ub - lb`) | Exact Rate |
+|---|---:|---:|---:|---:|
+| `max_nodes=0` | `0.89 ms` | **1,405×** | `3.76` | `19.3%` |
+| `max_nodes=64` | `5.52 ms` | **227×** | `2.44` | `54.1%` |
+| `max_nodes=256` | `15.9 ms` | **78.7×** | `1.69` | `67.9%` |
+| `max_nodes=512` | `27.6 ms` | **45.4×** | `1.42` | `70.6%` |
+| `approx_mces_j(j_min=0.85, max_nodes=64)` | `0.48 ms/pair` | **300×** | — | `100%` solved |
+
+Zero soundness or monotonicity violations across all benchmark and edge-case tests.
+
+## Development & Verification
 
 ```bash
-/workspace/MzKit/.venv/bin/python -u benchmarks/bench_vs_myopic.py
-```
+# Run Rust unit & randomized stress tests
+cd rust && cargo test --release
 
+# Verify all 73 Lean 4 headline theorems and kernel axioms
+lake clean && lake build && lake env lean VerifyAxioms.lean
+```

@@ -4,8 +4,13 @@
 # Rust build artifacts
 rust/target/
 
-# Python caches
+# Python build & caches
+build/
+dist/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+python/approx_mces/libapprox_mces.so
+python/approx_mces/libapprox_mces.dylib
+python/approx_mces/approx_mces.dll

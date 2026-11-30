@@ -1,0 +1,6 @@
+include README.md
+include setup.py
+include pyproject.toml
+include rust/Cargo.toml
+recursive-include rust/src *.rs
+recursive-include python/approx_mces *.py

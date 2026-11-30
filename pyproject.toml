@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "approx-mces"
+version = "0.3.0"
+description = "Fast, certified approximate and exact weighted MCES distance solver in native Rust with Lean 4 formal verification"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.21",
+    "rdkit>=2022.9",
+]
+
+[project.urls]
+Repository = "https://github.com/wchen99998/approx-mces"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]

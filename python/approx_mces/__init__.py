@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,10 +19,20 @@ from typing import Optional
 import numpy as np
 from rdkit import Chem
 
+__version__ = "0.3.0"
+
 STATUS_EXACT = 0
 STATUS_BELOW = 1
 STATUS_APPROX = 2
 _STATUS_NAMES = {0: "exact", 1: "below", 2: "approx"}
+
+
+def _shared_lib_name() -> str:
+    if sys.platform == "darwin":
+        return "libapprox_mces.dylib"
+    if sys.platform == "win32":
+        return "approx_mces.dll"
+    return "libapprox_mces.so"
 
 
 class _CMcesResult(ctypes.Structure):
@@ -38,10 +49,11 @@ class _CMcesResult(ctypes.Structure):
 
 def _load_lib() -> ctypes.CDLL:
     here = Path(__file__).resolve().parent
+    lib_name = _shared_lib_name()
     candidates = [
-        here.parent.parent / "rust" / "target" / "release" / "libapprox_mces.so",
-        here.parent.parent / "rust" / "target" / "debug" / "libapprox_mces.so",
-        here / "libapprox_mces.so",
+        here.parent.parent / "rust" / "target" / "release" / lib_name,
+        here.parent.parent / "rust" / "target" / "debug" / lib_name,
+        here / lib_name,
     ]
     for p in candidates:
         if p.exists():
@@ -70,8 +82,8 @@ def _load_lib() -> ctypes.CDLL:
                 lib.approx_mces_ex_c.restype = _CMcesResult
             return lib
     raise FileNotFoundError(
-        f"Could not find libapprox_mces.so in {candidates}. "
-        "Run `cd rust && cargo build --release` first."
+        f"Could not find {lib_name} in {candidates}. "
+        "Reinstall with `uv pip install .` or run `cd rust && cargo build --release`."
     )
 
 
