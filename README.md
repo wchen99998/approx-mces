@@ -114,6 +114,20 @@ On 109 exact stratified real molecular pairs (vs exact `myopic-mces 1.2.2` / HiG
 
 Zero soundness or monotonicity violations across all benchmark and edge-case tests.
 
+## Large-Scale Validation (`myopic-mces-data` / OSF `5sxfe`)
+
+Validated against the published precomputed `myopic-mces` biomolecular distance dataset ([`mces_distances.npz`](https://osf.io/5sxfe/overview), [`doi:10.17605/OSF.IO/5SXFE`](https://doi.org/10.17605/OSF.IO/5SXFE); 63,437 biomolecules, 1.24B computed pairs at threshold $T = 10$) across **5,372,753 molecular pairs** — including **100% of all 4,672,753 exact-regime pairs** ($0 \le d_{\text{OSF}} < 10$) — with **zero soundness violations (`100.000000%`)**:
+
+| Suite | Pairs Tested | Solver Settings | Soundness Check | Exact / Certification Rate | Median / Mean Time | Violations |
+|---|---:|---|---|---|---|---:|
+| **All $0 \le d_{\text{OSF}} < 10$** (exhaustive) | `4,672,753` | `threshold=10, max_nodes=256, time_limit=0.1s` | `lb <= d_osf <= ub`: **100.000000%** | **97.82%** exact (`4,570,681`); `0.029` MAE, `0.111` mean gap | `0.26 ms` / `2.98 ms` | **0** |
+| **Boundary $d_{\text{OSF}} = 10$** (uniform sample) | `200,000` | `threshold=10, max_nodes=256, time_limit=0.1s` | `ub >= 10.0`: **100.000000%** | `13.49%` exact `= 10`, `85.02%` proven `> 10`, `1.49%` approx `ub >= 10` | `0.33 ms` / `2.38 ms` | **0** |
+| **Above-threshold $d_{\text{OSF}} > 10$** (stratified: 100k each in `(10,15]`, `(15,20]`, `(20,30]`, `(30,50]`, `>50`) | `500,000` | uncensored, `max_nodes=64, time_limit=0.05s` | `ub >= d_osf`: **100.000000%** | **38.29%** solved exact (`191,434`); **87.65%** strictly tighter LB (`+2.45` mean over `myopic-mces` filter LB) | `9.14 ms` / `16.47 ms` | **0** |
+
+Key highlights:
+- **Exact-regime breakdown ($0 \le d_{\text{OSF}} < 10$)**: `115/115` (`100.0%`) exact at $d = 0$ (stereoisomers / isotope / charge isomers), `99.89%` exact on $(0, 3]$, `97.94%` exact on $(3, 6]$, and `97.73%` exact on $(6, 10)$, averaging `8.23` B&B nodes per pair (`p90 = 1.94 ms`, `p95 = 5.59 ms`).
+- **Stronger lower bounds above threshold ($d_{\text{OSF}} > 10$)**: Even at the root alone (`max_nodes=0`), `root_lb >= d_osf` held on `499,998 / 500,000` (`99.9996%`) pairs and was strictly tighter on `78.85%` (`+1.58` mean gain); with `max_nodes=64`, `lb > d_osf` on `87.65%` (`+2.45` mean gain) while solving `38.29%` of pairs to full optimality despite `myopic-mces` censoring above $T = 10$.
+
 ## Development & Verification
 
 ```bash
