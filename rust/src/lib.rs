@@ -22,6 +22,8 @@
 //!    - MRV / forced-fixing / regret-guided exact branching
 //!    - Multi-seed connected oriented-edge BFS region-growing + ruin-and-recreate + 1-opt/2-opt primal UB
 
+pub mod tanimoto;
+
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::slice;

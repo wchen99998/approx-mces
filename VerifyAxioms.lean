@@ -95,3 +95,89 @@ import ApproxMces
 #print axioms ApproxMces.running_hierarchy_monotone_and_exact
 #print axioms ApproxMces.ilp_equiv_partial_bij
 #print axioms ApproxMces.bound0_clamped_sound
+
+-- Module 8: TanimotoCore (Exact RDKit Spec, Division-Free Arithmetic & Bit-Permutation Invariance)
+#print axioms ApproxMces.inclusion_exclusion
+#print axioms ApproxMces.symDiff_add_two_inter
+#print axioms ApproxMces.tanimoto_eq_one_iff
+#print axioms ApproxMces.tanimoto_cross_mul_iff
+#print axioms ApproxMces.tanimoto_cross_mul_gt_iff
+#print axioms ApproxMces.tanimotoGe_pos_iff
+#print axioms ApproxMces.minInter_iff
+#print axioms ApproxMces.minInterGt_iff
+#print axioms ApproxMces.tanimoto_hamming_budget_iff
+#print axioms ApproxMces.hamming_budget_minInter_iff
+#print axioms ApproxMces.tanimoto_order_cross_mul_iff
+#print axioms ApproxMces.tanimoto_order_lt_cross_mul_iff
+#print axioms ApproxMces.tanimotoLe_trans
+#print axioms ApproxMces.bitPerm_tanimoto_invariant
+#print axioms ApproxMces.dedup_tanimoto_eq
+
+-- Module 9: TanimotoMetric (Lipkus Tanimoto Triangle Inequality & Multi-Pivot Pruning)
+#print axioms ApproxMces.tanimotoDist_self_zero
+#print axioms ApproxMces.tanimotoDist_eq_zero_iff
+#print axioms ApproxMces.tanimotoDist_symm
+#print axioms ApproxMces.tanimotoDist_add_tanimoto_eq_den
+#print axioms ApproxMces.lipkus_triangle_inequality
+#print axioms ApproxMces.lipkus_reverse_triangle_inequality
+#print axioms ApproxMces.pivot_tanimoto_diff_bound
+#print axioms ApproxMces.pivot_threshold_prune_sound
+#print axioms ApproxMces.multi_pivot_threshold_prune_sound
+#print axioms ApproxMces.pivot_topk_prune_sound
+
+-- Module 10: TanimotoPruning (Swamidass-Baldi, Positional Prefix, OR-Fold, Block-Popcount, Early Stop, Unified Pipeline)
+#print axioms ApproxMces.cardinality_upper_bound
+#print axioms ApproxMces.popcount_window_necessary
+#print axioms ApproxMces.popcount_window_prune_sound
+#print axioms ApproxMces.popcount_bucket_topk_stop
+#print axioms ApproxMces.universal_min_inter
+#print axioms ApproxMces.positional_prefix_filter_complete
+#print axioms ApproxMces.threshold_prefix_index_complete
+#print axioms ApproxMces.prefix_r_overlap_necessary
+#print axioms ApproxMces.block_popcount_min_sum_bound
+#print axioms ApproxMces.block_popcount_l1_duality
+#print axioms ApproxMces.block_popcount_prune_sound
+#print axioms ApproxMces.orFold_collision_slack_bound
+#print axioms ApproxMces.orFold_prune_sound
+#print axioms ApproxMces.suffix_early_stop_sound
+#print axioms ApproxMces.hamming_early_stop_sound
+#print axioms ApproxMces.hamming_early_stop_minInter_sound
+#print axioms ApproxMces.unified_threshold_pipeline_exact
+
+-- Module 11: TanimotoBulk (Packed BitVec 64, Occupancy Skip, OR-Fold64/128, CSA Bit-Plane Tree, CSR Hybrid & Optimality)
+#print axioms ApproxMces.packed_popcount_exact
+#print axioms ApproxMces.packed_inter_exact
+#print axioms ApproxMces.packed_symDiff_exact
+#print axioms ApproxMces.word_occupancy_skip_exact
+#print axioms ApproxMces.query_nonzero_words_exact
+#print axioms ApproxMces.packed_orFold64_bound
+#print axioms ApproxMces.packed_orFold128_bound
+#print axioms ApproxMces.word_prefix_hamming_early_stop
+#print axioms ApproxMces.csa_halfAdder_exact
+#print axioms ApproxMces.csa_fullAdder_exact
+#print axioms ApproxMces.csaFullCarryFast_eq
+#print axioms ApproxMces.bitSliced_addPlane_exact
+#print axioms ApproxMces.bitSliced_addTwoPlanes_csa_exact
+#print axioms ApproxMces.bitPlane_csa_bulk_exact
+#print axioms ApproxMces.bitPlane_zero_skip_exact
+#print axioms ApproxMces.postingList_accum_exact
+#print axioms ApproxMces.hybrid_freq_split_bulk_exact
+#print axioms ApproxMces.allPairs_hybrid_outerProduct_exact
+#print axioms ApproxMces.allPairs_symmetry_diag_and_zero
+#print axioms ApproxMces.rowPerm_and_dedup_exact
+#print axioms ApproxMces.freq_ordered_split_optimal
+
+-- Module 12: TanimotoExclude (Cross-Set Existential Short-Circuit & Greedy Sphere Exclusion)
+#print axioms ApproxMces.minInterMode_iff
+#print axioms ApproxMces.strict_popcount_window_necessary
+#print axioms ApproxMces.strict_universal_min_inter
+#print axioms ApproxMces.bitPerm_tanimotoMatches_invariant
+#print axioms ApproxMces.exists_neighbor_above_iff
+#print axioms ApproxMces.shortCircuit_witness_exact
+#print axioms ApproxMces.exclusion_pipeline_exact
+#print axioms ApproxMces.exclusion_edge_cases
+#print axioms ApproxMces.greedySphere_diversity
+#print axioms ApproxMces.greedySphere_maximal_coverage
+#print axioms ApproxMces.greedySphere_nodup
+#print axioms ApproxMces.greedySphere_pruned_oracle_equiv
+#print axioms ApproxMces.greedySphere_bitPerm_invariant

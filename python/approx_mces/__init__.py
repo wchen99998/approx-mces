@@ -302,3 +302,46 @@ def approx_mces_j(
         return math.nan, math.nan, 0.0, min(j_max, j_min), "below", r.nodes_expanded, dt
     j_est = min(ratio, bond_johnson(r.d_est, e1, e2))
     return r.d_est, j_est, j_min_c, j_max, "approx", r.nodes_expanded, dt
+
+
+from .tanimoto import (
+    BACKEND_ALGO,
+    BACKEND_AUTO,
+    BACKEND_NAIVE,
+    BACKEND_OPT,
+    TanimotoIndex,
+    all_pairs_tanimoto,
+    bulk_tanimoto,
+    exclude_similar,
+    pack_fingerprints,
+    sphere_exclude,
+    tanimoto_hardware_info,
+    tanimoto_pairwise_batch,
+    tanimoto_similarity,
+)
+
+__all__ = [
+    "__version__",
+    "STATUS_EXACT",
+    "STATUS_BELOW",
+    "STATUS_APPROX",
+    "FastMol",
+    "ApproxMcesResult",
+    "approx_mces",
+    "approx_mces_j",
+    "bond_johnson",
+    "mces_threshold_for",
+    "BACKEND_AUTO",
+    "BACKEND_NAIVE",
+    "BACKEND_ALGO",
+    "BACKEND_OPT",
+    "TanimotoIndex",
+    "pack_fingerprints",
+    "tanimoto_hardware_info",
+    "tanimoto_similarity",
+    "tanimoto_pairwise_batch",
+    "bulk_tanimoto",
+    "all_pairs_tanimoto",
+    "exclude_similar",
+    "sphere_exclude",
+]

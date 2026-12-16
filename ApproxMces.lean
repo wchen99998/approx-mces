@@ -5,3 +5,8 @@ import ApproxMces.ConvergentHierarchy
 import ApproxMces.ExactArithmetic
 import ApproxMces.DualBounds
 import ApproxMces.EquivAndBounds
+import ApproxMces.TanimotoCore
+import ApproxMces.TanimotoMetric
+import ApproxMces.TanimotoPruning
+import ApproxMces.TanimotoBulk
+import ApproxMces.TanimotoExclude
