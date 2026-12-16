@@ -224,3 +224,25 @@ import ApproxMces
 #print axioms ApproxMces.morgan_perm_fusion_exact
 #print axioms ApproxMces.morgan_perm_fusion_tanimoto_exact
 #print axioms ApproxMces.rdkit_reference_vectors_exact
+
+-- Module 15: MorganProgressive (Union-Mask Progressive Early Abort, Shared-Bitset & Sharded Billion-Scale Exclusion)
+#print axioms ApproxMces.packed_diff_exact
+#print axioms ApproxMces.morgan_round_monotone
+#print axioms ApproxMces.isNovelBall_antitone
+#print axioms ApproxMces.morgan_round_growth_bound
+#print axioms ApproxMces.morgan_r0_popcount_le_atoms
+#print axioms ApproxMces.morgan_popcount_le_radius_atoms
+#print axioms ApproxMces.unionMask_eq_active_union
+#print axioms ApproxMces.packedUnionMask_exact
+#print axioms ApproxMces.empty_ref_never_matches_active
+#print axioms ApproxMces.empty_active_set_never_matches
+#print axioms ApproxMces.unionMask_miss_lower_bound
+#print axioms ApproxMces.unionMask_inter_upper_bound
+#print axioms ApproxMces.unionMask_progressive_prune_sound
+#print axioms ApproxMces.morgan_unionMask_early_abort_sound
+#print axioms ApproxMces.popcount_progressive_prune_sound
+#print axioms ApproxMces.atomCount_upper_bound_prune_sound
+#print axioms ApproxMces.shared_excluded_skip_exact
+#print axioms ApproxMces.packed_shared_excluded_exact
+#print axioms ApproxMces.sharded_library_filter_exact
+#print axioms ApproxMces.contiguous_shards_order_exact

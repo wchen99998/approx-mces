@@ -33,15 +33,16 @@
 //!       `freq_ordered_split_optimal`).
 
 #[path = "tanimoto_simd.rs"]
-mod simd;
+pub(crate) mod simd;
 use crate::tanimoto_pool as pool;
 #[path = "tanimoto_exclude.rs"]
 mod exclude;
 
 pub use exclude::{
     min_inter_f64_gt, min_inter_rational_gt, sphere_exclude_mt, tanimoto_index_batch_has_match_c,
-    tanimoto_index_has_match_c, tanimoto_sphere_exclude_c,
+    tanimoto_index_filter_library_c, tanimoto_index_has_match_c, tanimoto_sphere_exclude_c,
 };
+pub(crate) use exclude::{MatchOutcome, MatchSpec};
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -349,16 +350,16 @@ impl ThresholdSpec {
 /// Exact 128-bit parity OR-fold sketch (`packed_orFold128_bound`).
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
-struct Fold128 {
-    even: u64,
-    odd: u64,
-    slack: u32,
-    _pad: u32,
+pub(crate) struct Fold128 {
+    pub(crate) even: u64,
+    pub(crate) odd: u64,
+    pub(crate) slack: u32,
+    pub(crate) _pad: u32,
 }
 
 impl Fold128 {
     #[inline]
-    fn from_words(words: &[u64], pop: u32) -> Self {
+    pub(crate) fn from_words(words: &[u64], pop: u32) -> Self {
         let mut even = 0u64;
         let mut odd = 0u64;
         let mut i = 0usize;
@@ -383,7 +384,7 @@ impl Fold128 {
     /// Provably sound upper bound on `|A ∩ B|` (`packed_orFold128_bound`):
     /// `|A ∩ B| <= popcnt(eA & eB) + popcnt(oA & oB) + min(slackA, slackB)`.
     #[inline(always)]
-    fn upper_bound(&self, other: &Fold128) -> u32 {
+    pub(crate) fn upper_bound(&self, other: &Fold128) -> u32 {
         (self.even & other.even).count_ones()
             + (self.odd & other.odd).count_ones()
             + self.slack.min(other.slack)
@@ -394,9 +395,9 @@ impl Fold128 {
 /// (`positional_prefix_filter_complete`, `threshold_prefix_index_complete`).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
-struct Posting {
-    rem: u32,
-    id: u32,
+pub(crate) struct Posting {
+    pub(crate) rem: u32,
+    pub(crate) id: u32,
 }
 
 /// Lipkus multi-pivot pruning check (`multi_pivot_threshold_prune_sound`, `pivot_topk_prune_sound`).
@@ -452,7 +453,7 @@ fn pivot_prunes(
 /// Aborts immediately as soon as `h > h_max = a + b - 2 * c_min`.
 /// If it survives, returns `Some(c)` where `c = (a + b - h) / 2 >= c_min` exactly!
 #[inline]
-fn verify_hamming_early_stop(
+pub(crate) fn verify_hamming_early_stop(
     a_words: &[u64],
     b_words: &[u64],
     a_pop: u32,
@@ -487,7 +488,7 @@ fn verify_hamming_early_stop(
 
 /// Exact intersection count between two permuted fingerprints (no early stop).
 #[inline(always)]
-fn exact_inter_words(a_words: &[u64], b_words: &[u64]) -> u32 {
+pub(crate) fn exact_inter_words(a_words: &[u64], b_words: &[u64]) -> u32 {
     let mut c = 0u32;
     for i in 0..a_words.len() {
         c += (a_words[i] & b_words[i]).count_ones();
@@ -1899,7 +1900,7 @@ impl PartialOrd for TopKEntry {
 // Reusable Per-Thread Query Scratch (Zero-Allocation Steady State)
 // ============================================================================
 
-struct QueryScratch {
+pub(crate) struct QueryScratch {
     q_perm: Vec<u64>,
     q_ranks: Vec<u32>,
     q_pivots: Vec<(u32, u32)>,
@@ -1911,7 +1912,7 @@ struct QueryScratch {
 }
 
 impl QueryScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         QueryScratch {
             q_perm: Vec::new(),
             q_ranks: Vec::new(),
@@ -1969,7 +1970,7 @@ fn with_bulk_scratch<R>(f: impl FnOnce(&mut BulkScratch) -> R) -> R {
 // Prefix Posting Directory (Flat 2D CSR when compact, Sparse Fallback for huge M)
 // ============================================================================
 
-enum PostingDir {
+pub(crate) enum PostingDir {
     /// Direct O(1) bucket-major 2D table: `offsets[bi * m + rank] .. offsets[bi * m + rank + 1]`.
     /// Bucket-major layout keeps all postings for a single bucket `bi` contiguous in L2 cache!
     Flat {
@@ -2422,7 +2423,7 @@ impl TanimotoIndex {
     /// Permute a raw query into `scratch.q_perm` + sorted `scratch.q_ranks` + `Fold128`.
     /// Pivot coordinates are computed lazily via `ensure_query_pivots` only when needed.
     #[inline]
-    fn prepare_query(&self, query: &[u64], scratch: &mut QueryScratch) -> (u32, Fold128) {
+    pub(crate) fn prepare_query(&self, query: &[u64], scratch: &mut QueryScratch) -> (u32, Fold128) {
         let mask = tail_word_mask(self.n_bits);
         scratch.q_perm.clear();
         scratch.q_perm.resize(self.w, 0u64);
@@ -2461,6 +2462,78 @@ impl TanimotoIndex {
             let u = a + self.pivot_pops[r] - c;
             scratch.q_pivots.push((c, u));
         }
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn max_pop(&self) -> u32 {
+        self.max_pop
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn orig_to_asc(&self) -> &[u32] {
+        &self.orig_to_asc
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn first_active_rank(&self) -> u32 {
+        self.first_active_rank
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn internal_to_orig(&self) -> &[u32] {
+        &self.internal_to_orig
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn bucket_offsets(&self) -> &[u32] {
+        &self.bucket_offsets
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn non_empty_buckets(&self) -> &[u32] {
+        &self.non_empty_buckets
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn fps_perm(&self) -> &[u64] {
+        &self.fps_perm
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn fold128(&self) -> &[Fold128] {
+        &self.fold128
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn post_dir(&self) -> &PostingDir {
+        &self.post_dir
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn postings(&self) -> &[Posting] {
+        &self.postings
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn popcounts_orig(&self) -> &[u32] {
+        &self.popcounts_orig
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn raw_fps(&self) -> &[u64] {
+        &self.raw_fps
     }
 
     // ------------------------------------------------------------------------
@@ -6030,6 +6103,101 @@ mod tests {
                 assert_eq!(fused_perm, scratch.q_perm, "q_perm mismatch for {smi}");
                 assert_eq!(fused_ranks, scratch.q_ranks, "q_ranks mismatch for {smi}");
             }
+        }
+    }
+
+    #[test]
+    fn test_filter_library_bitset_exact_equivalence() {
+        // Verify `TanimotoIndex::filter_library_bitset` & `tanimoto_index_filter_library_c`
+        // (`shared_excluded_skip_exact`) across exhaustive 6-bit, multi-tile 2048b/130b/dense,
+        // strict/non-strict, f64/rational, empty E, AlwaysMatches, NeverMatches, and NULL guards.
+        let mut fps6 = vec![0u64; 64];
+        for i in 0..64 {
+            fps6[i] = i as u64;
+        }
+        let idx6 = TanimotoIndex::build(&fps6, 64, 6);
+        let excl6: Vec<u64> = vec![0, 1, 7, 21, 42, 63];
+        for &strict in &[false, true] {
+            for &tau in &[-0.1, 0.0, 0.25, 0.5, 0.75, 1.0, 1.1] {
+                let (mut bn, mut ba, mut b1, mut b4) = ([0u64; 1], [0u64; 1], [0u64; 1], [0u64; 1]);
+                let cn = idx6.filter_library_bitset(&excl6, excl6.len(), tau, 0, 1, false, strict, &mut bn, BACKEND_NAIVE, 1);
+                let ca = idx6.filter_library_bitset(&excl6, excl6.len(), tau, 0, 1, false, strict, &mut ba, BACKEND_ALGO, 1);
+                let c1 = idx6.filter_library_bitset(&excl6, excl6.len(), tau, 0, 1, false, strict, &mut b1, BACKEND_OPT, 1);
+                let c4 = idx6.filter_library_bitset(&excl6, excl6.len(), tau, 0, 1, false, strict, &mut b4, BACKEND_OPT, 4);
+                assert_eq!(cn, ca);
+                assert_eq!(cn, c1);
+                assert_eq!(cn, c4);
+                assert_eq!(bn, ba, "6-bit filter_library algo mismatch tau={tau} strict={strict}");
+                assert_eq!(bn, b1, "6-bit filter_library opt 1T mismatch tau={tau} strict={strict}");
+                assert_eq!(bn, b4, "6-bit filter_library opt 4T mismatch tau={tau} strict={strict}");
+            }
+            // Empty exclusion set E must exclude 0 molecules even when AlwaysMatches!
+            let mut be = [u64::MAX; 1];
+            assert_eq!(idx6.filter_library_bitset(&[], 0, 0.0, 0, 1, false, strict, &mut be, BACKEND_OPT, 4), 0);
+            assert_eq!(be, [0]);
+            // Rational thresholds
+            for &(p, q) in &[(0u64, 1u64), (1, 3), (1, 2), (2, 3), (1, 1), (3, 2)] {
+                let (mut bn, mut bo) = ([0u64; 1], [0u64; 1]);
+                let cn = idx6.filter_library_bitset(&excl6, excl6.len(), 0.0, p, q, true, strict, &mut bn, BACKEND_NAIVE, 1);
+                let co = idx6.filter_library_bitset(&excl6, excl6.len(), 0.0, p, q, true, strict, &mut bo, BACKEND_OPT, 4);
+                assert_eq!(cn, co);
+                assert_eq!(bn, bo);
+            }
+        }
+
+        // Randomized multi-tile 2048b, 130b non-aligned, and dense sets (exercises CSA + inverted index + atomic MT)
+        let mut rng = TestRng::new(0xF117_E411_2026_1216);
+        for &(n, n_bits, avg_on, n_excl) in &[
+            (500usize, 2048u32, 45usize, 24usize),
+            (4100, 2048, 45, 16), // > TILE_SIZE (4096) with non-multiple-of-64 tail!
+            (300, 130, 14, 12),
+            (250, 512, 220, 10),
+        ] {
+            let w = words_for_bits(n_bits);
+            let mut lib_fps = make_zipf_fps(&mut rng, n, n_bits, avg_on);
+            // Inject zero rows & exact matches from excl_fps
+            for wi in 0..w {
+                lib_fps[wi] = 0;
+            }
+            let mut excl_fps = make_zipf_fps(&mut rng, n_excl, n_bits, avg_on);
+            for wi in 0..w {
+                excl_fps[wi] = 0; // empty exclusion molecule
+                excl_fps[w + wi] = lib_fps[7 * w + wi]; // exact match
+                excl_fps[2 * w + wi] = lib_fps[(n - 1) * w + wi]; // match on last tail bit
+            }
+            let idx = TanimotoIndex::build(&lib_fps, n, n_bits);
+            let nw = (n + 63) / 64;
+            for &strict in &[false, true] {
+                for &tau in &[0.0, 0.35, 0.55, 0.70, 0.85, 1.0] {
+                    let (mut bn, mut ba, mut b1, mut b4) = (vec![0u64; nw], vec![0u64; nw], vec![0u64; nw], vec![0u64; nw]);
+                    let cn = idx.filter_library_bitset(&excl_fps, n_excl, tau, 0, 1, false, strict, &mut bn, BACKEND_NAIVE, 1);
+                    let ca = idx.filter_library_bitset(&excl_fps, n_excl, tau, 0, 1, false, strict, &mut ba, BACKEND_ALGO, 1);
+                    let c1 = idx.filter_library_bitset(&excl_fps, n_excl, tau, 0, 1, false, strict, &mut b1, BACKEND_OPT, 1);
+                    let c4 = idx.filter_library_bitset(&excl_fps, n_excl, tau, 0, 1, false, strict, &mut b4, BACKEND_OPT, 4);
+                    assert_eq!(cn, ca);
+                    assert_eq!(cn, c1);
+                    assert_eq!(cn, c4);
+                    assert_eq!(bn, ba, "filter_library algo mismatch n={n} bits={n_bits} tau={tau} strict={strict}");
+                    assert_eq!(bn, b1, "filter_library opt 1T mismatch n={n} bits={n_bits} tau={tau} strict={strict}");
+                    assert_eq!(bn, b4, "filter_library opt 4T mismatch n={n} bits={n_bits} tau={tau} strict={strict}");
+                    // Verify trailing bits beyond `n` are strictly zero!
+                    if n % 64 != 0 {
+                        let tail_valid = (1u64 << (n & 63)) - 1;
+                        assert_eq!(b4[nw - 1] & !tail_valid, 0);
+                    }
+                }
+            }
+        }
+
+        // FFI NULL & short-buffer safety guards
+        unsafe {
+            let mut out = [0xFFFFu64; 1];
+            let p_idx = &idx6 as *const TanimotoIndex;
+            assert_eq!(tanimoto_index_filter_library_c(ptr::null(), excl6.as_ptr(), 6, 0.5, 0, 1, 0, 0, out.as_mut_ptr(), 1, BACKEND_OPT, 4), 0);
+            assert_eq!(tanimoto_index_filter_library_c(p_idx, excl6.as_ptr(), 6, 0.5, 0, 1, 0, 0, ptr::null_mut(), 1, BACKEND_OPT, 4), 0);
+            assert_eq!(tanimoto_index_filter_library_c(p_idx, excl6.as_ptr(), 6, 0.5, 0, 1, 0, 0, out.as_mut_ptr(), 0, BACKEND_OPT, 4), 0);
+            assert_eq!(tanimoto_index_filter_library_c(p_idx, ptr::null(), 6, 0.5, 0, 1, 0, 0, out.as_mut_ptr(), 1, BACKEND_OPT, 4), 0);
+            assert_eq!(out[0], 0);
         }
     }
 }

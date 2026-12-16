@@ -12,7 +12,9 @@
 //!   (`greedySphere_diversity`, `greedySphere_maximal_coverage`, `greedySphere_nodup`,
 //!   `greedySphere_pruned_oracle_equiv`, `greedySphere_bitPerm_invariant`).
 
+use std::cell::Cell;
 use std::slice;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 use super::{
     csa_word_scalar, exact_inter_words, min_inter_f64, min_inter_rational, pivot_prunes,
@@ -373,6 +375,147 @@ impl HybridBulkEngine {
         }
         false
     }
+
+    /// Tile-by-tile Hybrid Bit-Plane CSA + Sparse Tail scan marking ALL matching library
+    /// molecules into a shared `excluded` bitset (`shared_excluded_skip_exact`), skipping
+    /// entire 4096-target tiles when already fully excluded and skipping per-target verification
+    /// in O(1) when already excluded.
+    fn mark_matches_scan<B: ExcludedBitset>(
+        &self,
+        query: &[u64],
+        b_min: u32,
+        b_max: u32,
+        spec: MatchSpec,
+        use_simd: bool,
+        scratch: &mut BulkScratch,
+        excluded: &B,
+    ) {
+        let a = self.extract_query_bits(query, scratch);
+        if a == 0 || (scratch.active_planes.is_empty() && scratch.active_sparse.is_empty()) {
+            return;
+        }
+        for t in 0..self.n_tiles {
+            let min_pop = self.tile_min_pop[t];
+            if min_pop == 0 || min_pop > b_max {
+                continue;
+            }
+            let c_gate = spec.c_min(a, min_pop.max(b_min));
+            if c_gate > a {
+                continue;
+            }
+            let t_start = t * TILE_SIZE;
+            let t_len = (self.n - t_start).min(TILE_SIZE);
+            if excluded.is_tile_all_excluded(t_start >> 6, t_len) {
+                continue;
+            }
+            if use_simd {
+                self.eval_tile_counts_opt(t, 0, t_len, scratch);
+            } else {
+                self.eval_tile_counts_algo(t, t_len, scratch);
+            }
+            let gate16 = c_gate.min(u16::MAX as u32) as u16;
+            if use_simd && simd::filter_gate_u16_opt(&scratch.counts, t_len, gate16, &mut scratch.tile_hits) {
+                for &local16 in &scratch.tile_hits {
+                    let local = local16 as usize;
+                    let orig = t_start + local;
+                    if excluded.is_excluded(orig) {
+                        continue;
+                    }
+                    let b = self.popcounts[orig];
+                    if b >= b_min && b <= b_max && spec.matches_counts(a, b, scratch.counts[local] as u32) {
+                        excluded.set_excluded(orig);
+                    }
+                }
+            } else {
+                for local in 0..t_len {
+                    let c16 = scratch.counts[local];
+                    if c16 >= gate16 {
+                        let orig = t_start + local;
+                        if excluded.is_excluded(orig) {
+                            continue;
+                        }
+                        let b = self.popcounts[orig];
+                        if b >= b_min && b <= b_max && spec.matches_counts(a, b, c16 as u32) {
+                            excluded.set_excluded(orig);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-cost abstraction over a shared 1-bit-per-molecule `excluded` bitset
+/// (`shared_excluded_skip_exact`): non-atomic `Cell<u64>` for 1T, lock-free `AtomicU64` for MT.
+trait ExcludedBitset {
+    fn is_excluded(&self, orig: usize) -> bool;
+    fn set_excluded(&self, orig: usize);
+    fn is_tile_all_excluded(&self, start_word: usize, len: usize) -> bool;
+}
+
+struct LocalBitset<'a>(&'a [Cell<u64>]);
+
+impl<'a> ExcludedBitset for LocalBitset<'a> {
+    #[inline(always)]
+    fn is_excluded(&self, orig: usize) -> bool {
+        (self.0[orig >> 6].get() & (1u64 << (orig & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn set_excluded(&self, orig: usize) {
+        let cell = &self.0[orig >> 6];
+        cell.set(cell.get() | (1u64 << (orig & 63)));
+    }
+
+    #[inline]
+    fn is_tile_all_excluded(&self, start_word: usize, len: usize) -> bool {
+        let full_words = len >> 6;
+        for w in 0..full_words {
+            if self.0[start_word + w].get() != u64::MAX {
+                return false;
+            }
+        }
+        let rem = len & 63;
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            if (self.0[start_word + full_words].get() & mask) != mask {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct AtomicBitset<'a>(&'a [AtomicU64]);
+
+impl<'a> ExcludedBitset for AtomicBitset<'a> {
+    #[inline(always)]
+    fn is_excluded(&self, orig: usize) -> bool {
+        (self.0[orig >> 6].load(AtomicOrdering::Relaxed) & (1u64 << (orig & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn set_excluded(&self, orig: usize) {
+        self.0[orig >> 6].fetch_or(1u64 << (orig & 63), AtomicOrdering::Relaxed);
+    }
+
+    #[inline]
+    fn is_tile_all_excluded(&self, start_word: usize, len: usize) -> bool {
+        let full_words = len >> 6;
+        for w in 0..full_words {
+            if self.0[start_word + w].load(AtomicOrdering::Relaxed) != u64::MAX {
+                return false;
+            }
+        }
+        let rem = len & 63;
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            if (self.0[start_word + full_words].load(AtomicOrdering::Relaxed) & mask) != mask {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl TanimotoIndex {
@@ -401,6 +544,16 @@ impl TanimotoIndex {
         query: &[u64],
         outcome: MatchOutcome,
         backend: u32,
+    ) -> bool {
+        with_scratch(|scratch| self.has_match_with_scratch(query, outcome, backend, scratch))
+    }
+
+    pub(crate) fn has_match_with_scratch(
+        &self,
+        query: &[u64],
+        outcome: MatchOutcome,
+        backend: u32,
+        scratch: &mut QueryScratch,
     ) -> bool {
         if self.n == 0 {
             return false;
@@ -439,173 +592,465 @@ impl TanimotoIndex {
         }
 
         // Lean-verified short-circuit exclusion pipeline (`exclusion_pipeline_exact`):
-        with_scratch(|scratch| {
-            let (a, q_fold) = self.prepare_query(query, scratch);
-            if a == 0 {
-                return false;
-            }
-            let (b_min, b_max) = spec.popcount_window(a, self.max_pop);
-            if b_min > b_max {
-                return false;
-            }
+        let (a, q_fold) = self.prepare_query(query, scratch);
+        if a == 0 {
+            return false;
+        }
+        let (b_min, b_max) = spec.popcount_window(a, self.max_pop);
+        if b_min > b_max {
+            return false;
+        }
 
-            // Low-selectivity crossover -> tile-by-tile CSA with immediate tile early-exit!
-            if self.bulk_engine.supports_tiled_scan() {
-                let c_self = spec.c_min(a, a);
-                let use_csa = if use_simd {
-                    c_self <= a && (a - c_self + 1) > 12 && c_self * 4 <= a * 3
-                } else {
-                    c_self <= a && (a - c_self + 1) > 18 && c_self * 3 < a * 2
-                };
-                if use_csa {
-                    return self.bulk_engine.has_match_scan(
-                        query,
-                        b_min,
-                        b_max,
-                        spec,
-                        use_simd,
-                        &mut scratch.bulk,
-                    );
-                }
-            }
-
-            // Best-First Popcount-Bucket order (`shortCircuit_witness_exact`):
-            // Radiates outward from `b = a` by descending `min(a, b) / max(a, b)` so witnesses
-            // in nearby popcount buckets short-circuit immediately!
-            scratch.bucket_order.clear();
-            let start_pos = self.non_empty_buckets.partition_point(|&b| b < b_min);
-            for bi in start_pos..self.non_empty_buckets.len() {
-                let b = self.non_empty_buckets[bi];
-                if b > b_max {
-                    break;
-                }
-                scratch.bucket_order.push((b, bi));
-            }
-            scratch.bucket_order.sort_unstable_by(|&(b1, _), &(b2, _)| {
-                let lhs = (a.min(b2) as u64) * (a.max(b1) as u64);
-                let rhs = (a.min(b1) as u64) * (a.max(b2) as u64);
-                lhs.cmp(&rhs)
-                    .then_with(|| b1.abs_diff(a).cmp(&b2.abs_diff(a)))
-                    .then_with(|| b1.cmp(&b2))
-            });
-
-            let piv_rat = if self.num_pivots > 0 {
-                spec.pivot_rational()
+        // Low-selectivity crossover -> tile-by-tile CSA with immediate tile early-exit!
+        if self.bulk_engine.supports_tiled_scan() {
+            let c_self = spec.c_min(a, a);
+            let use_csa = if use_simd {
+                c_self <= a && (a - c_self + 1) > 12 && c_self * 4 <= a * 3
             } else {
-                None
+                c_self <= a && (a - c_self + 1) > 18 && c_self * 3 < a * 2
             };
-            let active_start = scratch.q_ranks.partition_point(|&r| r < self.first_active_rank);
+            if use_csa {
+                return self.bulk_engine.has_match_scan(
+                    query,
+                    b_min,
+                    b_max,
+                    spec,
+                    use_simd,
+                    &mut scratch.bulk,
+                );
+            }
+        }
 
-            for bo_idx in 0..scratch.bucket_order.len() {
-                let (b, bi) = scratch.bucket_order[bo_idx];
-                let c_min = spec.c_min(a, b);
-                if c_min > a.min(b) {
-                    continue;
-                }
-                let b_start = self.bucket_offsets[b as usize] as usize;
-                let b_end = self.bucket_offsets[b as usize + 1] as usize;
-                let b_len = b_end - b_start;
+        // Best-First Popcount-Bucket order (`shortCircuit_witness_exact`):
+        // Radiates outward from `b = a` by descending `min(a, b) / max(a, b)` so witnesses
+        // in nearby popcount buckets short-circuit immediately!
+        scratch.bucket_order.clear();
+        let start_pos = self.non_empty_buckets.partition_point(|&b| b < b_min);
+        for bi in start_pos..self.non_empty_buckets.len() {
+            let b = self.non_empty_buckets[bi];
+            if b > b_max {
+                break;
+            }
+            scratch.bucket_order.push((b, bi));
+        }
+        scratch.bucket_order.sort_unstable_by(|&(b1, _), &(b2, _)| {
+            let lhs = (a.min(b2) as u64) * (a.max(b1) as u64);
+            let rhs = (a.min(b1) as u64) * (a.max(b2) as u64);
+            lhs.cmp(&rhs)
+                .then_with(|| b1.abs_diff(a).cmp(&b2.abs_diff(a)))
+                .then_with(|| b1.cmp(&b2))
+        });
 
-                let p_len = (a - c_min + 1) as usize;
-                if active_start >= p_len {
-                    continue;
-                }
-                let active_prefix = &scratch.q_ranks[active_start..p_len];
-                let use_bucket_scan = if b_len <= 16 {
-                    true
-                } else if active_prefix.len() > 16 {
-                    let mut est = 0usize;
-                    for &rank in active_prefix {
-                        let sl = self.postings_for(rank, bi);
-                        if !sl.is_empty() && sl[0].rem >= c_min {
-                            est += sl.len();
-                            if est > b_len {
-                                break;
-                            }
+        let piv_rat = if self.num_pivots > 0 {
+            spec.pivot_rational()
+        } else {
+            None
+        };
+        let active_start = scratch.q_ranks.partition_point(|&r| r < self.first_active_rank);
+
+        for bo_idx in 0..scratch.bucket_order.len() {
+            let (b, bi) = scratch.bucket_order[bo_idx];
+            let c_min = spec.c_min(a, b);
+            if c_min > a.min(b) {
+                continue;
+            }
+            let b_start = self.bucket_offsets[b as usize] as usize;
+            let b_end = self.bucket_offsets[b as usize + 1] as usize;
+            let b_len = b_end - b_start;
+
+            let p_len = (a - c_min + 1) as usize;
+            if active_start >= p_len {
+                continue;
+            }
+            let active_prefix = &scratch.q_ranks[active_start..p_len];
+            let use_bucket_scan = if b_len <= 16 {
+                true
+            } else if active_prefix.len() > 16 {
+                let mut est = 0usize;
+                for &rank in active_prefix {
+                    let sl = self.postings_for(rank, bi);
+                    if !sl.is_empty() && sl[0].rem >= c_min {
+                        est += sl.len();
+                        if est > b_len {
+                            break;
                         }
                     }
-                    est > b_len
-                } else {
-                    false
-                };
+                }
+                est > b_len
+            } else {
+                false
+            };
 
-                if use_bucket_scan {
-                    if let Some((pp, pq)) = piv_rat {
-                        self.ensure_query_pivots(a, scratch);
-                        let u64_safe = self.n_bits <= 32768 && pq <= (1u64 << 30);
-                        for iid in b_start..b_end {
-                            if q_fold.upper_bound(&self.fold128[iid]) < c_min {
-                                continue;
-                            }
-                            let base = iid * self.num_pivots;
-                            if pivot_prunes(
-                                &scratch.q_pivots,
-                                &self.pivot_cu[base..base + self.num_pivots],
-                                pp,
-                                pq,
-                                u64_safe,
-                            ) {
-                                continue;
-                            }
-                            let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
-                            let hit = if use_simd {
-                                simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
-                            } else {
-                                verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
-                            };
-                            if hit.is_some() {
-                                return true;
-                            }
+            if use_bucket_scan {
+                if let Some((pp, pq)) = piv_rat {
+                    self.ensure_query_pivots(a, scratch);
+                    let u64_safe = self.n_bits <= 32768 && pq <= (1u64 << 30);
+                    for iid in b_start..b_end {
+                        if q_fold.upper_bound(&self.fold128[iid]) < c_min {
+                            continue;
                         }
-                    } else {
-                        for iid in b_start..b_end {
-                            if q_fold.upper_bound(&self.fold128[iid]) < c_min {
-                                continue;
-                            }
-                            let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
-                            let hit = if use_simd {
-                                simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
-                            } else {
-                                verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
-                            };
-                            if hit.is_some() {
-                                return true;
-                            }
+                        let base = iid * self.num_pivots;
+                        if pivot_prunes(
+                            &scratch.q_pivots,
+                            &self.pivot_cu[base..base + self.num_pivots],
+                            pp,
+                            pq,
+                            u64_safe,
+                        ) {
+                            continue;
+                        }
+                        let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
+                        let hit = if use_simd {
+                            simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
+                        } else {
+                            verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
+                        };
+                        if hit.is_some() {
+                            return true;
                         }
                     }
                 } else {
-                    let epoch = scratch.next_epoch(b_len);
-                    for &rank in &scratch.q_ranks[active_start..p_len] {
-                        let sl = self.postings_for(rank, bi);
-                        for entry in sl {
-                            if entry.rem < c_min {
-                                break;
-                            }
-                            let iid = entry.id as usize;
-                            let local = iid - b_start;
-                            if scratch.seen_epoch[local] == epoch {
-                                continue;
-                            }
-                            scratch.seen_epoch[local] = epoch;
+                    for iid in b_start..b_end {
+                        if q_fold.upper_bound(&self.fold128[iid]) < c_min {
+                            continue;
+                        }
+                        let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
+                        let hit = if use_simd {
+                            simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
+                        } else {
+                            verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
+                        };
+                        if hit.is_some() {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                let epoch = scratch.next_epoch(b_len);
+                for &rank in &scratch.q_ranks[active_start..p_len] {
+                    let sl = self.postings_for(rank, bi);
+                    for entry in sl {
+                        if entry.rem < c_min {
+                            break;
+                        }
+                        let iid = entry.id as usize;
+                        let local = iid - b_start;
+                        if scratch.seen_epoch[local] == epoch {
+                            continue;
+                        }
+                        scratch.seen_epoch[local] = epoch;
 
-                            if q_fold.upper_bound(&self.fold128[iid]) < c_min {
-                                continue;
-                            }
-                            let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
-                            let hit = if use_simd {
-                                simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
-                            } else {
-                                verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
-                            };
-                            if hit.is_some() {
-                                return true;
-                            }
+                        if q_fold.upper_bound(&self.fold128[iid]) < c_min {
+                            continue;
+                        }
+                        let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
+                        let hit = if use_simd {
+                            simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
+                        } else {
+                            verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
+                        };
+                        if hit.is_some() {
+                            return true;
                         }
                     }
                 }
             }
-            false
-        })
+        }
+        false
+    }
+
+    /// Mark all library molecules in `self` matching a single exclusion query `query` into
+    /// the shared `excluded` bitset, skipping any already-excluded `orig_id` in O(1) before
+    /// `Fold128`, pivot, or Hamming verification (`shared_excluded_skip_exact`).
+    fn mark_query_matches<B: ExcludedBitset>(
+        &self,
+        query: &[u64],
+        spec: MatchSpec,
+        use_simd: bool,
+        scratch: &mut QueryScratch,
+        excluded: &B,
+    ) {
+        let (a, q_fold) = self.prepare_query(query, scratch);
+        if a == 0 {
+            return;
+        }
+        let (b_min, b_max) = spec.popcount_window(a, self.max_pop);
+        if b_min > b_max {
+            return;
+        }
+
+        // Low-selectivity crossover -> tile-by-tile CSA with shared-bitset skip!
+        if self.bulk_engine.supports_tiled_scan() {
+            let c_self = spec.c_min(a, a);
+            let use_csa = if use_simd {
+                c_self <= a && (a - c_self + 1) > 12 && c_self * 4 <= a * 3
+            } else {
+                c_self <= a && (a - c_self + 1) > 18 && c_self * 3 < a * 2
+            };
+            if use_csa {
+                self.bulk_engine.mark_matches_scan(
+                    query,
+                    b_min,
+                    b_max,
+                    spec,
+                    use_simd,
+                    &mut scratch.bulk,
+                    excluded,
+                );
+                return;
+            }
+        }
+
+        let start_pos = self.non_empty_buckets.partition_point(|&b| b < b_min);
+        let piv_rat = if self.num_pivots > 0 {
+            spec.pivot_rational()
+        } else {
+            None
+        };
+        let active_start = scratch.q_ranks.partition_point(|&r| r < self.first_active_rank);
+
+        for bi in start_pos..self.non_empty_buckets.len() {
+            let b = self.non_empty_buckets[bi];
+            if b > b_max {
+                break;
+            }
+            let c_min = spec.c_min(a, b);
+            if c_min > a.min(b) {
+                continue;
+            }
+            let b_start = self.bucket_offsets[b as usize] as usize;
+            let b_end = self.bucket_offsets[b as usize + 1] as usize;
+            let b_len = b_end - b_start;
+
+            let p_len = (a - c_min + 1) as usize;
+            if active_start >= p_len {
+                continue;
+            }
+            let active_prefix = &scratch.q_ranks[active_start..p_len];
+            let use_bucket_scan = if b_len <= 16 {
+                true
+            } else if active_prefix.len() > 16 {
+                let mut est = 0usize;
+                for &rank in active_prefix {
+                    let sl = self.postings_for(rank, bi);
+                    if !sl.is_empty() && sl[0].rem >= c_min {
+                        est += sl.len();
+                        if est > b_len {
+                            break;
+                        }
+                    }
+                }
+                est > b_len
+            } else {
+                false
+            };
+
+            if use_bucket_scan {
+                if let Some((pp, pq)) = piv_rat {
+                    self.ensure_query_pivots(a, scratch);
+                    let u64_safe = self.n_bits <= 32768 && pq <= (1u64 << 30);
+                    for iid in b_start..b_end {
+                        let orig = self.internal_to_orig[iid] as usize;
+                        if excluded.is_excluded(orig) {
+                            continue;
+                        }
+                        if q_fold.upper_bound(&self.fold128[iid]) < c_min {
+                            continue;
+                        }
+                        let base = iid * self.num_pivots;
+                        if pivot_prunes(
+                            &scratch.q_pivots,
+                            &self.pivot_cu[base..base + self.num_pivots],
+                            pp,
+                            pq,
+                            u64_safe,
+                        ) {
+                            continue;
+                        }
+                        let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
+                        let hit = if use_simd {
+                            simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
+                        } else {
+                            verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
+                        };
+                        if hit.is_some() {
+                            excluded.set_excluded(orig);
+                        }
+                    }
+                } else {
+                    for iid in b_start..b_end {
+                        let orig = self.internal_to_orig[iid] as usize;
+                        if excluded.is_excluded(orig) {
+                            continue;
+                        }
+                        if q_fold.upper_bound(&self.fold128[iid]) < c_min {
+                            continue;
+                        }
+                        let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
+                        let hit = if use_simd {
+                            simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
+                        } else {
+                            verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
+                        };
+                        if hit.is_some() {
+                            excluded.set_excluded(orig);
+                        }
+                    }
+                }
+            } else {
+                let epoch = scratch.next_epoch(b_len);
+                for &rank in &scratch.q_ranks[active_start..p_len] {
+                    let sl = self.postings_for(rank, bi);
+                    for entry in sl {
+                        if entry.rem < c_min {
+                            break;
+                        }
+                        let iid = entry.id as usize;
+                        let local = iid - b_start;
+                        if scratch.seen_epoch[local] == epoch {
+                            continue;
+                        }
+                        scratch.seen_epoch[local] = epoch;
+
+                        let orig = self.internal_to_orig[iid] as usize;
+                        if excluded.is_excluded(orig) {
+                            continue;
+                        }
+                        if q_fold.upper_bound(&self.fold128[iid]) < c_min {
+                            continue;
+                        }
+                        let b_words = &self.fps_perm[iid * self.w..(iid + 1) * self.w];
+                        let hit = if use_simd {
+                            simd::verify_hamming_opt(&scratch.q_perm, b_words, a, b, c_min)
+                        } else {
+                            verify_hamming_early_stop(&scratch.q_perm, b_words, a, b, c_min)
+                        };
+                        if hit.is_some() {
+                            excluded.set_excluded(orig);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inverted `|L| >> |E|` library exclusion (`shared_excluded_skip_exact`):
+    /// Queries this indexed library `L` (`self.n` molecules) with a small exclusion set `E`
+    /// (`n_excl` molecules), setting bit `i` in `out_excluded_bits` (`len >= (self.n + 63) / 64`)
+    /// iff `∃ r ∈ E` matching `L[i]`. Returns the total number of excluded library molecules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn filter_library_bitset(
+        &self,
+        excl_fps: &[u64],
+        n_excl: usize,
+        tau: f64,
+        p: u64,
+        q: u64,
+        use_rational: bool,
+        strict: bool,
+        out_excluded_bits: &mut [u64],
+        backend: u32,
+        threads: u32,
+    ) -> usize {
+        let n_words_out = (self.n + 63) / 64;
+        if n_words_out == 0 {
+            return 0;
+        }
+        let out_slice = &mut out_excluded_bits[..n_words_out];
+        out_slice.fill(0);
+        if n_excl == 0 {
+            return 0;
+        }
+
+        let outcome = MatchSpec::classify(tau, p, q, use_rational, strict);
+        let spec = match outcome {
+            MatchOutcome::NeverMatches => return 0,
+            MatchOutcome::AlwaysMatches => {
+                let full = self.n >> 6;
+                for w in 0..full {
+                    out_slice[w] = u64::MAX;
+                }
+                let rem = self.n & 63;
+                if rem > 0 {
+                    out_slice[full] = (1u64 << rem) - 1;
+                }
+                return self.n;
+            }
+            MatchOutcome::Active(sp) => sp,
+        };
+
+        if self.w == 0 {
+            return 0;
+        }
+
+        let eff = resolve_backend(backend);
+        if eff == BACKEND_NAIVE {
+            let mask = tail_word_mask(self.n_bits);
+            for qi in 0..n_excl {
+                let qrow = &excl_fps[qi * self.w..(qi + 1) * self.w];
+                let a = popcount_packed(qrow, self.n_bits);
+                if a == 0 {
+                    continue;
+                }
+                for j in 0..self.n {
+                    if (out_slice[j >> 6] & (1u64 << (j & 63))) != 0 {
+                        continue;
+                    }
+                    let b = self.popcounts_orig[j];
+                    if b == 0 {
+                        continue;
+                    }
+                    let trow = &self.raw_fps[j * self.w..(j + 1) * self.w];
+                    let mut c = 0u32;
+                    for wi in 0..(self.w - 1) {
+                        c += (qrow[wi] & trow[wi]).count_ones();
+                    }
+                    c += ((qrow[self.w - 1] & mask) & trow[self.w - 1]).count_ones();
+                    if spec.matches_counts(a, b, c) {
+                        out_slice[j >> 6] |= 1u64 << (j & 63);
+                    }
+                }
+            }
+            return out_slice.iter().map(|w| w.count_ones() as usize).sum();
+        }
+
+        let use_simd = eff == BACKEND_OPT;
+        let nt = resolve_threads(threads, eff);
+        let eff_nt = pool::effective_threads(nt);
+
+        if eff_nt > 1 && n_excl >= 4 {
+            let atomic_bits: Vec<AtomicU64> = (0..n_words_out).map(|_| AtomicU64::new(0)).collect();
+            let next_q = AtomicUsize::new(0);
+            let ab_ref = AtomicBitset(&atomic_bits);
+            pool::parallel_run(eff_nt, |_tid, _cnt_t| {
+                let mut local_scratch = QueryScratch::new();
+                loop {
+                    let qi = next_q.fetch_add(1, AtomicOrdering::Relaxed);
+                    if qi >= n_excl {
+                        break;
+                    }
+                    let qrow = &excl_fps[qi * self.w..(qi + 1) * self.w];
+                    self.mark_query_matches(qrow, spec, use_simd, &mut local_scratch, &ab_ref);
+                }
+            });
+            let mut total = 0usize;
+            for wi in 0..n_words_out {
+                let word = atomic_bits[wi].load(AtomicOrdering::Relaxed);
+                out_slice[wi] = word;
+                total += word.count_ones() as usize;
+            }
+            return total;
+        }
+
+        let cells = Cell::from_mut(out_slice).as_slice_of_cells();
+        let lb_ref = LocalBitset(cells);
+        with_scratch(|scratch| {
+            for qi in 0..n_excl {
+                let qrow = &excl_fps[qi * self.w..(qi + 1) * self.w];
+                self.mark_query_matches(qrow, spec, use_simd, scratch, &lb_ref);
+            }
+        });
+        out_slice.iter().map(|w| w.count_ones() as usize).sum()
     }
 }
 
@@ -1898,5 +2343,58 @@ pub unsafe extern "C" fn tanimoto_sphere_exclude_c(
         backend,
         threads,
         smask,
+    ) as u32
+}
+
+/// Inverted `|L| >> |E|` library exclusion on a pre-indexed library `TanimotoIndex`.
+/// Writes a 1-bit-per-molecule `excluded` bitset into `out_excluded_bits[0..(N+63)/64]`
+/// (bit `i` = `1` iff library molecule `i` matches ANY molecule in `excl_fps[0..n_excl]`).
+/// Returns the total number of excluded library molecules.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tanimoto_index_filter_library_c(
+    ptr: *const TanimotoIndex,
+    excl_fps: *const u64,
+    n_excl: u32,
+    tau: f64,
+    num: u64,
+    den: u64,
+    use_rational: u32,
+    strict: u32,
+    out_excluded_bits: *mut u64,
+    out_bits_len: usize,
+    backend: u32,
+    threads: u32,
+) -> u32 {
+    if ptr.is_null() || out_excluded_bits.is_null() {
+        return 0;
+    }
+    let idx = &*ptr;
+    let req_words = (idx.n + 63) / 64;
+    if req_words == 0 || out_bits_len < req_words {
+        return 0;
+    }
+    let out_bits = slice::from_raw_parts_mut(out_excluded_bits, req_words);
+    let ne = n_excl as usize;
+    if ne > 0 && idx.w > 0 && excl_fps.is_null() {
+        out_bits.fill(0);
+        return 0;
+    }
+    let sexcl = if ne == 0 || idx.w == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(excl_fps, ne * idx.w)
+    };
+    idx.filter_library_bitset(
+        sexcl,
+        ne,
+        tau,
+        num,
+        den,
+        use_rational != 0,
+        strict != 0,
+        out_bits,
+        backend,
+        threads,
     ) as u32
 }

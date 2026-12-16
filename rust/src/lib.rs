@@ -26,6 +26,7 @@ pub mod tanimoto_pool;
 pub mod tanimoto;
 pub mod smiles;
 pub mod morgan;
+pub mod scale_filter;
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};

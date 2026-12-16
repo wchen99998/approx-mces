@@ -323,6 +323,12 @@ from .morgan import (
     morgan_fingerprint_from_graph,
     morgan_fingerprints,
 )
+from .scale import (
+    ShardedTanimotoLibrary,
+    apply_excluded_bitset_to_smiles_file,
+    filter_smiles_file,
+    filter_smiles_iter,
+)
 
 __all__ = [
     "__version__",
@@ -350,4 +356,8 @@ __all__ = [
     "sphere_exclude",
     "morgan_fingerprints",
     "morgan_fingerprint_from_graph",
+    "filter_smiles_file",
+    "filter_smiles_iter",
+    "ShardedTanimotoLibrary",
+    "apply_excluded_bitset_to_smiles_file",
 ]

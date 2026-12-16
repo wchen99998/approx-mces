@@ -28,6 +28,19 @@ pub enum ParseStatus {
     Invalid = 2,
 }
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastParseStatus {
+    Ok = 0,
+    NeedsFallback = 1,
+    Invalid = 2,
+    /// Guaranteed RDKit-valid SMILES with sanitized atom count `< min_atoms`
+    /// (`atomCount_upper_bound_prune_sound`). Never masks invalid SMILES (e.g.
+    /// bad valence, un-Kekulizable `c1cccc1`, or non-ring aromatic `c1ccccc1-c`)
+    /// as `PrunedAtomCount`.
+    PrunedAtomCount = 3,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ParsedAtom {
     pub atomic_num: u16,
@@ -268,18 +281,143 @@ impl SmilesScratch {
     }
 }
 
+/// Zero-alloc SMILES column extraction from a line (strips trailing `\r`/`\n`).
+/// - `delimiter == None`: split on ASCII space/tab (skip leading, collapse runs, standard `.smi`).
+/// - `delimiter == Some(d)`: split on exact byte `d`, trim spaces/tabs & optional matching `"..."`.
+/// Returns `&[]` if `smiles_col` is out of bounds or line is blank.
+#[inline]
+pub fn extract_smiles_from_line(
+    line: &[u8],
+    smiles_col: usize,
+    delimiter: Option<u8>,
+) -> &[u8] {
+    let mut end = line.len();
+    while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+        end -= 1;
+    }
+    let s = &line[..end];
+    if s.is_empty() {
+        return &[];
+    }
+
+    match delimiter {
+        None => {
+            let len = s.len();
+            let mut i = 0usize;
+            let mut col = 0usize;
+            while i < len {
+                while i < len && (s[i] == b' ' || s[i] == b'\t') {
+                    i += 1;
+                }
+                if i >= len {
+                    break;
+                }
+                let start = i;
+                while i < len && s[i] != b' ' && s[i] != b'\t' {
+                    i += 1;
+                }
+                if col == smiles_col {
+                    return &s[start..i];
+                }
+                col += 1;
+            }
+            &[]
+        }
+        Some(delim) => {
+            let mut col = 0usize;
+            let mut start = 0usize;
+            let len = s.len();
+            let mut found: Option<&[u8]> = None;
+            let mut i = 0usize;
+            while i <= len {
+                if i == len || s[i] == delim {
+                    if col == smiles_col {
+                        found = Some(&s[start..i]);
+                        break;
+                    }
+                    col += 1;
+                    start = i + 1;
+                }
+                i += 1;
+            }
+            let mut cell = match found {
+                Some(c) => c,
+                None => return &[],
+            };
+            while !cell.is_empty() && (cell[0] == b' ' || cell[0] == b'\t') {
+                cell = &cell[1..];
+            }
+            while !cell.is_empty()
+                && (cell[cell.len() - 1] == b' ' || cell[cell.len() - 1] == b'\t')
+            {
+                cell = &cell[..cell.len() - 1];
+            }
+            if cell.len() >= 2 && cell[0] == b'"' && cell[cell.len() - 1] == b'"' {
+                cell = &cell[1..cell.len() - 1];
+            }
+            cell
+        }
+    }
+}
+
 /// Clears `out` and parses `smiles` (empty `b""` -> 0 atoms, `ParseStatus::Ok`).
+#[inline]
 pub fn parse_smiles_into(
     smiles: &[u8],
     out: &mut ParsedMol,
     scratch: &mut SmilesScratch,
 ) -> ParseStatus {
+    match parse_smiles_core(smiles, 0, out, scratch) {
+        FastParseStatus::Ok | FastParseStatus::PrunedAtomCount => ParseStatus::Ok,
+        FastParseStatus::NeedsFallback => ParseStatus::NeedsFallback,
+        FastParseStatus::Invalid => ParseStatus::Invalid,
+    }
+}
+
+/// Clears `out` and parses `smiles`, skipping Stage 5 aromaticity perception and Stage 6
+/// `ParsedMol` emission whenever the sanitized RDKit-valid molecule has `< min_atoms` atoms
+/// (`atomCount_upper_bound_prune_sound`).
+///
+/// Always validates syntax, explicit-H stripping, Kekulization, RDKit valence bounds, and
+/// ring-membership of lowercase aromatic atoms BEFORE returning `PrunedAtomCount`, so invalid
+/// SMILES (e.g. `c1cccc1`, `C(C)(C)(C)(C)C`, `[CH5]`, `c1ccccc1-c`) are NEVER masked.
+#[inline]
+pub fn parse_smiles_into_with_min_atoms(
+    smiles: &[u8],
+    min_atoms: usize,
+    out: &mut ParsedMol,
+    scratch: &mut SmilesScratch,
+) -> FastParseStatus {
+    parse_smiles_core(smiles, min_atoms, out, scratch)
+}
+
+#[inline(always)]
+fn parse_smiles_core(
+    smiles: &[u8],
+    min_atoms: usize,
+    out: &mut ParsedMol,
+    scratch: &mut SmilesScratch,
+) -> FastParseStatus {
     out.clear();
     if smiles.is_empty() {
-        return ParseStatus::Ok;
+        return if min_atoms > 0 {
+            FastParseStatus::PrunedAtomCount
+        } else {
+            FastParseStatus::Ok
+        };
     }
     if smiles[0].is_ascii_whitespace() || smiles[smiles.len() - 1].is_ascii_whitespace() {
-        return ParseStatus::NeedsFallback;
+        return FastParseStatus::NeedsFallback;
+    }
+
+    // Helper closure mapping internal Stage 1-5 ParseStatus -> FastParseStatus
+    #[inline(always)]
+    fn map_st(st: ParseStatus) -> FastParseStatus {
+        match st {
+            ParseStatus::Ok => FastParseStatus::Ok,
+            ParseStatus::NeedsFallback => FastParseStatus::NeedsFallback,
+            ParseStatus::Invalid => FastParseStatus::Invalid,
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -340,7 +478,7 @@ pub fn parse_smiles_into(
                 };
                 i += adv;
                 if n_atoms >= MAX_FAST_ATOMS {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
                 let idx = n_atoms;
                 n_atoms += 1;
@@ -370,10 +508,10 @@ pub fn parse_smiles_into(
                         &mut has_parsed_arom,
                     );
                     if st != ParseStatus::Ok {
-                        return st;
+                        return map_st(st);
                     }
                 } else if has_explicit_pending {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 prev_atom = idx as u16;
                 pending_bond = 0;
@@ -386,11 +524,11 @@ pub fn parse_smiles_into(
             b'[' => {
                 let (raw_atom, next_i, st) = parse_bracket_atom(smiles, i);
                 if st != ParseStatus::Ok {
-                    return st;
+                    return map_st(st);
                 }
                 i = next_i;
                 if n_atoms >= MAX_FAST_ATOMS {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
                 let idx = n_atoms;
                 n_atoms += 1;
@@ -417,10 +555,10 @@ pub fn parse_smiles_into(
                         &mut has_parsed_arom,
                     );
                     if bst != ParseStatus::Ok {
-                        return bst;
+                        return map_st(bst);
                     }
                 } else if has_explicit_pending {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 prev_atom = idx as u16;
                 pending_bond = 0;
@@ -431,8 +569,12 @@ pub fn parse_smiles_into(
             }
 
             b'-' | b'=' | b'#' | b':' | b'/' | b'\\' => {
+                // Dative bond `->` -> delegate cleanly to RDKit
+                if b == b'-' && i + 1 < len && smiles[i + 1] == b'>' {
+                    return FastParseStatus::NeedsFallback;
+                }
                 if prev_atom == NONE_U16 || has_explicit_pending {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 let (bt, dir) = match b {
                     b'-' => (BOND_SINGLE, 0u8),
@@ -449,14 +591,20 @@ pub fn parse_smiles_into(
                 i += 1;
             }
 
-            b'$' | b'*' => return ParseStatus::NeedsFallback,
+            // Dative bond `<-` -> delegate cleanly to RDKit
+            b'<' if i + 1 < len && smiles[i + 1] == b'-' => {
+                return FastParseStatus::NeedsFallback;
+            }
+
+            // Quadruple bond `$`, wildcard `*`, any-bond `~`, or space/tab CXSMILES/name suffix
+            b'$' | b'*' | b'~' | b' ' | b'\t' => return FastParseStatus::NeedsFallback,
 
             b'(' => {
                 if prev_atom == NONE_U16 || has_explicit_pending || just_opened_branch {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 if branch_sp >= MAX_BRANCH_DEPTH {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
                 scratch.branch_stack[branch_sp] = prev_atom;
                 branch_sp += 1;
@@ -466,7 +614,7 @@ pub fn parse_smiles_into(
 
             b')' => {
                 if branch_sp == 0 || has_explicit_pending || just_opened_branch || just_saw_dot {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 branch_sp -= 1;
                 prev_atom = scratch.branch_stack[branch_sp];
@@ -476,7 +624,7 @@ pub fn parse_smiles_into(
             b'.' => {
                 if prev_atom == NONE_U16 || has_explicit_pending || just_opened_branch || just_saw_dot
                 {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 prev_atom = NONE_U16;
                 just_saw_dot = true;
@@ -485,7 +633,7 @@ pub fn parse_smiles_into(
 
             b'0'..=b'9' => {
                 if prev_atom == NONE_U16 || just_opened_branch {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 let r = (b - b'0') as usize;
                 i += 1;
@@ -501,7 +649,7 @@ pub fn parse_smiles_into(
                     pending_dir,
                 );
                 if st != ParseStatus::Ok {
-                    return st;
+                    return map_st(st);
                 }
                 pending_bond = 0;
                 pending_dir = 0;
@@ -510,18 +658,18 @@ pub fn parse_smiles_into(
 
             b'%' => {
                 if prev_atom == NONE_U16 || just_opened_branch {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 if i + 1 < len && smiles[i + 1] == b'(' {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
                 if i + 2 >= len {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 let d1 = smiles[i + 1];
                 let d2 = smiles[i + 2];
                 if !(b'1'..=b'9').contains(&d1) || !(b'0'..=b'9').contains(&d2) {
-                    return ParseStatus::Invalid;
+                    return FastParseStatus::Invalid;
                 }
                 let r = ((d1 - b'0') as usize) * 10 + ((d2 - b'0') as usize);
                 i += 3;
@@ -537,20 +685,20 @@ pub fn parse_smiles_into(
                     pending_dir,
                 );
                 if st != ParseStatus::Ok {
-                    return st;
+                    return map_st(st);
                 }
                 pending_bond = 0;
                 pending_dir = 0;
                 has_explicit_pending = false;
             }
 
-            _ => return ParseStatus::Invalid,
+            _ => return FastParseStatus::Invalid,
         }
     }
 
     if branch_sp != 0 || open_ring_mask != 0 || has_explicit_pending || just_saw_dot || n_atoms == 0
     {
-        return ParseStatus::Invalid;
+        return FastParseStatus::Invalid;
     }
 
     // -------------------------------------------------------------------------
@@ -605,7 +753,7 @@ pub fn parse_smiles_into(
                             false // RDKit transfers direction to heavy neighbor and strips [H]
                         } else if has_other_h_single {
                             // e.g. [H]/C([H])=C/C (redundant stereo on =CH2) -> delegate cleanly
-                            return ParseStatus::NeedsFallback;
+                            return FastParseStatus::NeedsFallback;
                         } else {
                             true // No other single bond on nbr -> RDKit keeps [H]
                         }
@@ -616,7 +764,7 @@ pub fn parse_smiles_into(
                         scratch.remove_flag[v] = true;
                         let new_eh = scratch.raw_atoms[nbr].explicit_hs.saturating_add(1);
                         if new_eh > 8 {
-                            return ParseStatus::NeedsFallback;
+                            return FastParseStatus::NeedsFallback;
                         }
                         scratch.raw_atoms[nbr].explicit_hs = new_eh;
                         any_removed = true;
@@ -670,10 +818,10 @@ pub fn parse_smiles_into(
             let a = scratch.raw_atoms[v];
             if (a.flags & FLAG_IS_METAL) != 0 {
                 if scratch.adj_deg[v] != 0 || a.explicit_hs != 0 {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
                 if !is_safe_isolated_metal_charge(a.atomic_num, a.formal_charge) {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
             }
         }
@@ -685,7 +833,7 @@ pub fn parse_smiles_into(
     if has_parsed_arom {
         let st = kekulize_parsed_aromatic(scratch, n_atoms, n_bonds);
         if st != ParseStatus::Ok {
-            return st;
+            return map_st(st);
         }
     }
 
@@ -714,16 +862,52 @@ pub fn parse_smiles_into(
                 Some(target_val) => {
                     scratch.raw_atoms[v].implicit_hs = target_val - v_exp;
                 }
-                None => return ParseStatus::NeedsFallback,
+                None => return FastParseStatus::NeedsFallback,
             }
         } else {
             match bracket_max_explicit_valence(a.atomic_num, a.formal_charge) {
                 Some(max_v) if v_exp <= max_v => {
                     scratch.raw_atoms[v].implicit_hs = 0;
                 }
-                _ => return ParseStatus::NeedsFallback,
+                _ => return FastParseStatus::NeedsFallback,
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 4.5: Exact Atom-Count Early Prune (`atomCount_upper_bound_prune_sound`)
+    // Runs AFTER syntax, RemoveHs, Kekulization, and exact RDKit valence validation
+    // so chemically invalid tiny SMILES (e.g. `c1cccc1`, `C(C)(C)(C)(C)C`, `[CH5]`,
+    // `c1ccccc1-c`, `cc`) are NEVER masked as `PrunedAtomCount`, while skipping
+    // Stage 5 Hückel/SSSR/fused aromaticity perception + Stage 6 ParsedMol emission!
+    // -------------------------------------------------------------------------
+    if min_atoms > 0 && n_atoms < min_atoms {
+        if !has_parsed_arom {
+            return FastParseStatus::PrunedAtomCount;
+        }
+        if n_ring_closures == 0 {
+            return FastParseStatus::NeedsFallback;
+        }
+        let n_blks = find_ring_blocks_tarjan(scratch, n_atoms, n_bonds);
+        if n_blks == 0 {
+            return FastParseStatus::NeedsFallback;
+        }
+        for v in 0..n_atoms {
+            if (scratch.raw_atoms[v].flags & FLAG_PARSED_AROM) != 0 {
+                let deg = scratch.adj_deg[v] as usize;
+                let mut in_ring = false;
+                for k in 0..deg {
+                    if scratch.bond_in_ring[adj_bond(scratch.adj[v][k]) as usize] {
+                        in_ring = true;
+                        break;
+                    }
+                }
+                if !in_ring {
+                    return FastParseStatus::NeedsFallback;
+                }
+            }
+        }
+        return FastParseStatus::PrunedAtomCount;
     }
 
     // -------------------------------------------------------------------------
@@ -738,14 +922,14 @@ pub fn parse_smiles_into(
         }
         let st = perceive_rdkit_aromaticity(scratch, n_atoms, n_bonds);
         if st != ParseStatus::Ok {
-            return st;
+            return map_st(st);
         }
 
         if has_parsed_arom {
             for v in 0..n_atoms {
                 if (scratch.raw_atoms[v].flags & FLAG_PARSED_AROM) != 0 && !scratch.is_arom_atom[v]
                 {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
             }
             for e in 0..n_bonds {
@@ -754,12 +938,12 @@ pub fn parse_smiles_into(
                     && !scratch.is_arom_bond[e]
                     && rb.bond_type == BOND_DOUBLE
                 {
-                    return ParseStatus::NeedsFallback;
+                    return FastParseStatus::NeedsFallback;
                 }
             }
         }
     } else if has_parsed_arom {
-        return ParseStatus::NeedsFallback;
+        return FastParseStatus::NeedsFallback;
     }
 
     // -------------------------------------------------------------------------
@@ -810,7 +994,7 @@ pub fn parse_smiles_into(
         });
     }
 
-    ParseStatus::Ok
+    FastParseStatus::Ok
 }
 
 // =============================================================================
@@ -942,7 +1126,7 @@ fn parse_bracket_atom(smiles: &[u8], start: usize) -> (RawAtom, usize, ParseStat
         return (dummy, i, ParseStatus::Invalid);
     }
 
-    if smiles[i] == b'*' {
+    if smiles[i] == b'*' || smiles[i] == b'#' {
         return (dummy, i, ParseStatus::NeedsFallback);
     }
     let c0 = smiles[i];
@@ -1450,7 +1634,7 @@ fn kekulize_parsed_aromatic(
             }
             continue;
         }
-        if arom_deg as usize > MAX_KEK_DEG {
+        if arom_deg > 3 || scratch.adj_deg[v].saturating_add(a.explicit_hs) > 3 {
             return ParseStatus::NeedsFallback;
         }
         let s = scratch.non_arom_bo[v].saturating_add(arom_deg);
@@ -3207,6 +3391,17 @@ mod tests {
             "[c]1ccccc1",
             "[235U]",
             "C[Fe](C)C",
+            // RDKit SMILES extensions (must return NeedsFallback, NEVER Invalid!)
+            "[NH3]->[Pt](Cl)(Cl)<-[NH3]",
+            "C->[Fe]",
+            "[Fe]<-N",
+            "C~C",
+            "[#6]",
+            "[#6H3]",
+            "CCO |r|",
+            "CCO |&1:0|",
+            "CCO foo",
+            "C%(100)CCC%(100)",
         ] {
             let (st, _) = parse(fb);
             assert_eq!(st, ParseStatus::NeedsFallback, "expected NeedsFallback for {fb}");
@@ -3324,5 +3519,113 @@ mod tests {
             let na = m.atoms.iter().filter(|a| a.is_aromatic).count();
             assert_eq!(na, exp_na, "O/S ring-size arom atom count mismatch: {smi}");
         }
+    }
+
+    #[test]
+    fn test_parse_with_min_atoms_soundness() {
+        let mut mol = ParsedMol::new();
+        let mut scratch = SmilesScratch::new();
+
+        // Empty SMILES: Ok when min_atoms == 0, PrunedAtomCount when min_atoms > 0
+        assert_eq!(
+            parse_smiles_into_with_min_atoms(b"", 0, &mut mol, &mut scratch),
+            FastParseStatus::Ok
+        );
+        assert_eq!(
+            parse_smiles_into_with_min_atoms(b"", 1, &mut mol, &mut scratch),
+            FastParseStatus::PrunedAtomCount
+        );
+
+        // Valid tiny molecules below min_atoms -> PrunedAtomCount (exact post-RemoveHs atom count!)
+        for smi in [
+            "C",
+            "CCO",
+            "[H]C([H])([H])[H]", // 5 lexical atoms -> 1 sanitized atom < 4!
+            "c1ccccc1",          // 6 atoms < 8
+            "c1ccc1",            // valid cyclobutadiene, 4 atoms < 8
+            "c1cc[nH]c1",        // 5 atoms < 8
+            "C1=CC=CC=C1",       // 6 atoms < 8
+            "[Na+].[Cl-]",       // 2 atoms < 8
+            "CC(=O)[O-].[Na+]",  // 5 atoms < 8
+        ] {
+            let st = parse_smiles_into_with_min_atoms(smi.as_bytes(), 8, &mut mol, &mut scratch);
+            assert_eq!(st, FastParseStatus::PrunedAtomCount, "expected prune for {smi}");
+            assert!(mol.atoms.is_empty());
+        }
+
+        // Exact boundary n_atoms == min_atoms -> Ok (NOT pruned!)
+        let st = parse_smiles_into_with_min_atoms(b"c1ccccc1", 6, &mut mol, &mut scratch);
+        assert_eq!(st, FastParseStatus::Ok);
+        assert_eq!(mol.atoms.len(), 6);
+        assert!(mol.atoms.iter().all(|a| a.is_aromatic));
+
+        // Retained directional [H] counts as a real sanitized atom: [H]/N=C/C has 4 atoms!
+        assert_eq!(
+            parse_smiles_into_with_min_atoms(b"[H]/N=C/C", 4, &mut mol, &mut scratch),
+            FastParseStatus::Ok
+        );
+        assert_eq!(mol.atoms.len(), 4);
+        assert_eq!(
+            parse_smiles_into_with_min_atoms(b"[H]/N=C/C", 5, &mut mol, &mut scratch),
+            FastParseStatus::PrunedAtomCount
+        );
+
+        // Chemically INVALID tiny SMILES MUST NEVER return PrunedAtomCount (must be NeedsFallback or Invalid)!
+        for bad_chem in [
+            "c1cccc1",          // un-Kekulizable 5-ring
+            "c1nncn1",          // un-Kekulizable triazole
+            "C(C)(C)(C)(C)C",   // pentavalent C
+            "CN(C)(C)(C)C",     // pentavalent neutral N
+            "[CH5]",            // overvalent bracket C
+            "C#C=C",            // pentavalent C
+            "cc",               // non-ring aromatic atoms
+            "c",                // lone lowercase c
+            "c1ccccc1-c",       // non-ring aromatic atom 6
+            "c1ccccc1-cc",      // non-ring aromatic chain
+            "c1c[cH2]c[cH2]c1", // un-Kekulizable
+            "c1cc(C)(C)c(C)(C)c1", // sp3 lowercase c (total_deg 4)
+            "c1ccc2c(c1)(C)cccc2", // bridgehead lowercase c with extra methyl (total_deg 4)
+            "CN(Cc1cccc(C#N)c1)c1nc2(cnn2-c2ccccc2)c(=O)[nH]1", // spiro lowercase c (arom_deg 4)
+        ] {
+            let st = parse_smiles_into_with_min_atoms(bad_chem.as_bytes(), 20, &mut mol, &mut scratch);
+            assert_eq!(
+                st,
+                FastParseStatus::NeedsFallback,
+                "chemically invalid SMILES must not be pruned: {bad_chem}"
+            );
+        }
+
+        // Syntactically INVALID tiny SMILES -> Invalid (never PrunedAtomCount)
+        for bad_syn in ["C1CC", "C((C))", "[H2]", "C11", ".C", "C."] {
+            let st = parse_smiles_into_with_min_atoms(bad_syn.as_bytes(), 20, &mut mol, &mut scratch);
+            assert_eq!(st, FastParseStatus::Invalid, "expected Invalid for {bad_syn}");
+        }
+    }
+
+    #[test]
+    fn test_extract_smiles_from_line() {
+        // Standard whitespace-delimited .smi (delimiter == None)
+        assert_eq!(extract_smiles_from_line(b"CCO ethanol\n", 0, None), b"CCO");
+        assert_eq!(extract_smiles_from_line(b"CCO\tethanol\r\n", 0, None), b"CCO");
+        assert_eq!(extract_smiles_from_line(b"  \t CCO   ethanol  \r\n", 0, None), b"CCO");
+        assert_eq!(extract_smiles_from_line(b"MOL1   c1ccccc1   benzene\n", 1, None), b"c1ccccc1");
+        assert_eq!(extract_smiles_from_line(b"MOL1\tc1ccccc1\tbenzene", 2, None), b"benzene");
+        assert_eq!(extract_smiles_from_line(b"ONLY_ONE", 1, None), b"");
+        assert_eq!(extract_smiles_from_line(b"   \t  \r\n", 0, None), b"");
+        assert_eq!(extract_smiles_from_line(b"", 0, None), b"");
+
+        // Explicit TSV delimiter (Some(b'\t'))
+        assert_eq!(extract_smiles_from_line(b"id1\tCCO\tname\r\n", 1, Some(b'\t')), b"CCO");
+        assert_eq!(extract_smiles_from_line(b"\tCCO\t", 0, Some(b'\t')), b"");
+        assert_eq!(extract_smiles_from_line(b"\tCCO\t", 1, Some(b'\t')), b"CCO");
+        assert_eq!(extract_smiles_from_line(b"a\tb", 2, Some(b'\t')), b"");
+
+        // Explicit CSV delimiter (Some(b',')) with trimming and optional matching quotes
+        assert_eq!(extract_smiles_from_line(b"id1, CCO , 1.5\r\n", 1, Some(b',')), b"CCO");
+        assert_eq!(extract_smiles_from_line(b"id1, \"c1ccccc1\" , 1.5\n", 1, Some(b',')), b"c1ccccc1");
+        assert_eq!(extract_smiles_from_line(b"\"CCO\",mol1", 0, Some(b',')), b"CCO");
+        assert_eq!(extract_smiles_from_line(b"\"\",mol1", 0, Some(b',')), b"");
+        assert_eq!(extract_smiles_from_line(b"\"CCO,mol1", 0, Some(b',')), b"\"CCO");
+        assert_eq!(extract_smiles_from_line(b"", 0, Some(b',')), b"");
     }
 }

@@ -12,3 +12,4 @@ import ApproxMces.TanimotoBulk
 import ApproxMces.TanimotoExclude
 import ApproxMces.MorganRing
 import ApproxMces.MorganFingerprint
+import ApproxMces.MorganProgressive

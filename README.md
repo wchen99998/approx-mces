@@ -1,8 +1,8 @@
 # Approx-MCES
 
-Fast, certified approximate (and anytime-exact) solver for **weighted Maximum Common Edge Subgraph (MCES) distance** and **Bond-Johnson MCES similarity**, compatible with `myopic-mces 1.2.2` (Kretschmer et al.), together with a **provably exact, 0-ULP RDKit-compatible native SMILES → Morgan/ECFP fingerprint & Tanimoto similarity/exclusion engine** delivering up to **120× faster Morgan fingerprinting**, **388× faster end-to-end SMILES screening**, and **100×–4,350× faster fingerprint Tanimoto search & exclusion over RDKit**.
+Fast, certified approximate (and anytime-exact) solver for **weighted Maximum Common Edge Subgraph (MCES) distance** and **Bond-Johnson MCES similarity**, compatible with `myopic-mces 1.2.2` (Kretschmer et al.), together with a **provably exact, 0-ULP RDKit-compatible native SMILES → Morgan/ECFP fingerprint, Tanimoto similarity/exclusion, and billion-scale (`80M–1B`) library-filtering engine** delivering up to **120× faster Morgan fingerprinting**, **388× faster streaming SMILES screening**, **4,350× faster in-memory Tanimoto search/exclusion**, and **38,900× faster repeated sharded library exclusion over RDKit** at constant RAM.
 
-All engines run as a zero-dependency native Rust library called from Python, with all algorithmic soundness, monotonicity, pruning, Morgan isomorphism-invariance, and exactness guarantees formally verified in Lean 4 (**188 theorems**, `0 sorry`, standard axioms only).
+All engines run as a zero-dependency native Rust library called from Python, with all algorithmic soundness, monotonicity, pruning, Morgan isomorphism-invariance, progressive early-abort, and shared-bitset sharding guarantees formally verified in Lean 4 (**208 theorems**, `0 sorry`, standard axioms only).
 
 ## Method Overview
 
@@ -221,19 +221,76 @@ Measured on a 2C/4T AMD EPYC 9B45 (AVX-512 `VPOPCNTDQ`) against idiomatic RDKit 
 - **One-time index build**: `~2.0 µs/fp` (`218–223 ms` for 100k fingerprints — breaks even in ~27–39 queries vs RDKit).
 - **Held-out query verification**: Independent tests on held-out queries outside the reference database confirmed 0-ULP exactness and **121×–127×** bulk (`50k`), **243×–1,424×** threshold (`50k`), **109×–122×** Top-K (`50k`), and **588×–4,358×** cross-set exclusion (`100k`) speedups over RDKit.
 
+## Billion-Scale Library Exclusion (`|L| ≫ |E|`, 80M–1B Molecules)
+
+For filtering ultra-large screening libraries (`L`, 80M–1B SMILES) against small exclusion sets (`E`, e.g., 10–1,000 known actives/patents), `approx-mces` provides three Lean-4-verified (`ApproxMces/MorganProgressive.lean`, 20 theorems), 64-bit (`u64`), 0-ULP RDKit-exact modes (`rust/src/scale_filter.rs`, `python/approx_mces/scale.py`):
+
+1. **Streaming Chunked File / Iterable Filter (`filter_smiles_file`, `filter_smiles_iter`) — Constant `O(|E|)` RAM**: Reads arbitrarily large `.smi`/`.tsv`/`.csv` files in line-aligned byte chunks (default 8 MiB, preserving headers/CRLF/exact line order), never materializing a fingerprint matrix. Applies Lean-verified Stage-1 atom-count pre-skip (`atomCount_upper_bound_prune_sound`), progressive Round-0/Round-1 Union-Mask `U_E` early abort (`unionMask_progressive_prune_sound` & `popcount_progressive_prune_sound`), and first-witness short-circuit verification, with a main-thread GIL-safe RDKit fallback for exotic SMILES.
+2. **Reusable On-Disk `ShardedTanimotoLibrary` — Sublinear `o(N)` Repeated Filtering**: Streams SMILES into versioned, little-endian `.amces` shards in either **`mode="full"`** (`720.7 B/mol`, partial-read `pread`/`Seek` prefix inverted index) or **`mode="compact"`** (`280.0 B/mol`, popcount-bucketed `Fold128` + packed FPs). Queries maintain a shared 1-bit/mol `excluded` bitset (`shared_excluded_skip_exact` & `sharded_library_filter_exact`) and emit surviving lines in a single sequential buffered pass.
+3. **In-Memory Inverted `TanimotoIndex.filter_library`**: Queries an indexed library `L` with a small exclusion set `E` using a lock-free shared `excluded` bitset (`return_mask=True`, `return_bitset=True`, or keep indices).
+
+### Usage (Billion-Scale Exclusion)
+
+```python
+from approx_mces import (
+    TanimotoIndex,
+    ShardedTanimotoLibrary,
+    filter_smiles_file,
+    filter_smiles_iter,
+)
+
+exclude = ["c1ccccc1O", "CC(=O)Oc1ccccc1C(=O)O"]
+
+# 1. Constant-RAM streaming file-to-file filter (supports .smi, .tsv, .csv, headers, CRLF)
+stats = filter_smiles_file(
+    "library_80m.smi", "filtered.smi", exclude,
+    threshold=0.70, smiles_col=0, delimiter=None, has_header=False, on_invalid="error",
+)
+
+# 2. Constant-RAM streaming over any Python iterable of SMILES
+kept = list(filter_smiles_iter(smiles_stream, exclude, threshold=0.70))
+
+# 3. Reusable on-disk sharded library ("full" for fastest queries, "compact" for 280 B/mol)
+with ShardedTanimotoLibrary.build_from_smiles_file(
+    "library_80m.smi", "library_shards/", shard_size=1_000_000, mode="compact"
+) as lib:
+    excluded_bits, qstats = lib.filter_bitset(exclude, threshold=0.85, return_stats=True)
+    lib.filter_smiles_file("library_80m.smi", "filtered.smi", exclude, threshold=0.85)
+
+# 4. In-memory inverted library exclusion on an existing TanimotoIndex
+idx = TanimotoIndex.from_smiles(["CCO", "c1ccccc1O", "c1ccccc1"])
+keep_ids = idx.filter_library(exclude, threshold=0.70)
+```
+
+### Billion-Scale Benchmark Summary (vs RDKit)
+
+Measured on a 2C/4T AMD EPYC 9B45 on a real `1,000,000`-line `.smi` file (`68.83 MB`, 5 shards × 200k for sharded modes, `r=2, 2048b`; `benchmarks/scale_exclude_results.json`, **88/88 checks passed**, **30,000,000 `(L, E)` pairs audited with `FN = 0, FP = 0`**, **100.0% native Rust (`fallback=0`)**):
+
+| Billion-Scale Workload (`r=2, 2048b`, `opt` MT 2C/4T) | Measured (1M / 100k) | Speedup vs RDKit | Peak RSS Delta / Disk | Projected 80M / 1B (2C/4T) |
+|---|---:|---:|---:|---:|
+| **Streaming `filter_smiles_file`** (`1M` lines, `\|E\|=10`, `τ=0.50 / 0.70 / 0.85`) | `2.09 / 1.74 / 1.58 s` (`479k–634k mol/s`; `61.1%` R1-pruned @ `0.85`) | **54× / 64× / 71×** | **`+13.7 MiB` RAM** (`64.4 MiB` `VmHWM`) | `2.1–2.8 min` / `26.3–34.8 min` *(64C NVMe: ~4–8 s / ~50–90 s)* |
+| **Streaming `filter_smiles_file`** (`1M` lines, `\|E\|=100`, `τ=0.50 / 0.70 / 0.85`) | `2.19 / 2.39 / 2.07 s` (`418k–484k mol/s`) | **49×–57×** | **`+14.2 MiB` RAM** (`64.8 MiB` `VmHWM`) | `2.8–3.2 min` / `34.4–39.9 min` |
+| **Streaming `filter_smiles_file`** (`1M` lines, `\|E\|=1000`, `τ=0.50 / 0.70 / 0.85`) | `2.15 / 2.86 / 2.40 s` (`350k–465k mol/s`) | **61×–81×** | **`+15.8 MiB` RAM** (`66.5 MiB` `VmHWM`) | `2.9–3.8 min` / `35.9–47.6 min` |
+| **Sharded `Full` Query** (`1M` mols, `\|E\|=10`, `τ=0.70 / 0.85`) | `10.91 / 2.88 ms` (`6.17% / 2.25%` disk read) | **10,271× / 38,931×** | **`+5.6 MiB` RAM**; `720.7 B/mol` (`57.7 / 720.7 GB`) | `0.87 / 0.23 s` (80M) / `10.9 / 2.9 s` (1B) |
+| **Sharded `Full` Query** (`1M` mols, `\|E\|=100`, `τ=0.50 / 0.70 / 0.85`) | `95.2 / 60.2 / 23.1 ms` (`6.59%` read @ `0.85`) | **1,233× / 1,950× / 5,090×** | build `2.67 s` (`375k mol/s`) | `1.8–7.6 s` (80M) / `23–95 s` (1B) |
+| **Sharded `Compact` Query** (`1M` mols, `\|E\|=10`, `τ=0.70 / 0.85`) | `11.20 / 6.39 ms` (`13.8% / 8.0%` disk read) | **10,001× / 17,543×** | **`+6.2 MiB` RAM**; **`280.0 B/mol`** (`22.4 / 280.0 GB`) | `0.90 / 0.51 s` (80M) / `11.2 / 6.4 s` (1B) |
+| **Sharded `Compact` Query** (`1M` mols, `\|E\|=100`, `τ=0.50 / 0.70 / 0.85`) | `93.0 / 57.3 / 30.2 ms` (`11.9%` read @ `0.85`) | **1,262× / 2,047× / 3,882×** | build `1.77 s` (`564k mol/s`) | `2.4–7.4 s` (80M) / `30–93 s` (1B) |
+| **In-Memory `TanimotoIndex.filter_library`** (`N=100k`, `\|E\|=10 / 100 / 500`, `τ=0.85`) | `0.023 / 0.163 / 0.868 ms` | **2,815× / 4,161× / 3,921×** | *(τ=0.70: **442× / 572× / 827×**)* | — |
+
 ## Development & Verification
 
 ```bash
-# Run Rust unit, differential, and randomized stress tests (35 suites: MCES + Tanimoto + Exclusion + SMILES + Morgan)
+# Run Rust unit, differential, and randomized stress tests (48 suites: MCES + Tanimoto + Exclusion + SMILES + Morgan + Scale)
 cd rust && cargo test --release
 
-# Verify all 188 Lean 4 headline theorems (73 MCES + 76 Tanimoto/Exclusion + 39 Morgan) and kernel axioms
+# Verify all 208 Lean 4 headline theorems (73 MCES + 76 Tanimoto/Exclusion + 39 Morgan + 20 MorganProgressive) and kernel axioms
 lake clean && lake build && lake env lean VerifyAxioms.lean
 
-# Reproduce the Tanimoto, Exclusion, and End-to-End Morgan/SMILES RDKit benchmark suites
+# Reproduce the Tanimoto, Exclusion, End-to-End Morgan/SMILES, and Billion-Scale RDKit benchmark suites
 python benchmarks/bench_tanimoto.py --quick
 python benchmarks/bench_tanimoto_exclude.py
 python benchmarks/bench_morgan_e2e.py
+python benchmarks/bench_scale_exclude.py
 ```
 
 ## License

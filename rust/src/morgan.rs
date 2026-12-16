@@ -19,6 +19,17 @@
 //!       `Fold128` query fusion (`morgan_direct_pack_exact`, `morgan_perm_fusion_exact`,
 //!       `morgan_fold_pow2_mask_exact`).
 
+//! - `ApproxMces/MorganProgressive.lean`:
+//!     * Progressive Morgan monotonicity & remaining-growth bounds (`packed_diff_exact`,
+//!       `morgan_round_monotone`, `isNovelBall_antitone`, `morgan_round_growth_bound`,
+//!       `morgan_r0_popcount_le_atoms`, `morgan_popcount_le_radius_atoms`).
+//!     * Union-Mask `U_E` progressive Round-0/1 early-abort & popcount/atom-count pruning
+//!       (`unionMask_eq_active_union`, `packedUnionMask_exact`, `empty_ref_never_matches_active`,
+//!       `empty_active_set_never_matches`, `unionMask_miss_lower_bound`,
+//!       `unionMask_inter_upper_bound`, `unionMask_progressive_prune_sound`,
+//!       `morgan_unionMask_early_abort_sound`, `popcount_progressive_prune_sound`,
+//!       `atomCount_upper_bound_prune_sound`).
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::slice;
@@ -27,7 +38,9 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use crate::smiles::{
     parse_smiles_into, ParseStatus, ParsedAtom, ParsedBond, ParsedMol, SmilesScratch,
 };
-use crate::tanimoto::{resolve_backend, resolve_threads, words_for_bits, BACKEND_OPT};
+use crate::tanimoto::{
+    popcount_packed, resolve_backend, resolve_threads, tail_word_mask, words_for_bits, BACKEND_OPT,
+};
 use crate::tanimoto_pool::{parallel_run, SyncMutPtr};
 
 // ============================================================================
@@ -684,9 +697,443 @@ pub fn compute_in_ring(
 // ============================================================================
 
 /// Monomorphized zero-overhead bit emission sink (`morgan_direct_pack_exact`,
-/// `morgan_perm_fusion_exact`, `morgan_fold_pow2_mask_exact`).
+/// `morgan_perm_fusion_exact`, `morgan_fold_pow2_mask_exact`, `morgan_unionMask_early_abort_sound`).
 trait BitEmitter {
     fn emit(&mut self, fid: u32);
+
+    /// Progressive early-abort hook invoked after round `k` (`k = 0` after radius-0 invariants,
+    /// `k = 1` after layer 0, ..., `k < radius`). Compiles away to zero instructions for
+    /// non-progressive callers.
+    #[inline(always)]
+    fn check_early_abort(&self, _k: u32, _n_alive_k: u32) -> Option<MorganFilterOutcome> {
+        None
+    }
+}
+
+/// Lean-4-verified Union-Mask (`U_E`) progressive exclusion filter (`MorganProgressive.lean`).
+///
+/// Built once from a small exclusion set `E`, enabling zero-false-negative early abort at:
+/// - Stage 1 SMILES parsing (`min_atoms`, certified by `atomCount_upper_bound_prune_sound`)
+/// - Morgan Round 0 (`PrunedR0`, certified by `unionMask_progressive_prune_sound` & `popcount_progressive_prune_sound`)
+/// - Morgan Round 1+ (`PrunedR1`, before computing Round 2+)
+/// - Complete FP check (`can_prune_final` / `can_prune_fp`).
+#[derive(Debug, Clone)]
+pub struct UnionExclusionFilter {
+    pub n_bits: u32,
+    pub w: usize,
+    pub radius: u32,
+    /// `U_E = OR_{r in E_active} r`, masked by `tail_word_mask(n_bits)`.
+    pub union_mask: Vec<u64>,
+    /// Minimum popcount over `E_active` (`1` if `E_active` is empty).
+    pub b_min_e: u32,
+    /// Maximum popcount over `E_active` (`0` if `E_active` is empty).
+    pub b_max_e: u32,
+    pub has_active_refs: bool,
+    /// Sound rational lower bound `p_lo / q_lo <= next_down(tau)` for `f64` (`q_lo = 1 << 52`,
+    /// or exact `1 / 1` for `tau == 1.0`), or exact `(p, q)` when `use_rational == true`.
+    pub p_lo: u64,
+    pub q_lo: u64,
+    pub strict: bool,
+    pub always_matches: bool,
+    pub never_matches: bool,
+    /// `0` if inactive; exact `atomCount_upper_bound_prune_sound` minimum atom count otherwise.
+    pub min_atoms: usize,
+}
+
+/// Outcome of progressive Morgan fingerprint generation against a `UnionExclusionFilter`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MorganFilterOutcome {
+    PrunedAtomCount = 0,
+    PrunedR0 = 1,
+    PrunedR1 = 2,
+    /// Full packed Morgan FP written to `out_words[..w]` with exact popcount.
+    Complete(u32),
+}
+
+impl UnionExclusionFilter {
+    /// Construct a `UnionExclusionFilter` from `n_ref` contiguous packed `u64` exclusion
+    /// fingerprints (`ref_fps.len() >= n_ref * words_for_bits(n_bits)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        ref_fps: &[u64],
+        n_ref: usize,
+        n_bits: u32,
+        radius: u32,
+        tau: f64,
+        p: u64,
+        q: u64,
+        use_rational: bool,
+        strict: bool,
+    ) -> Self {
+        let w = words_for_bits(n_bits);
+        assert!(
+            ref_fps.len() >= n_ref.saturating_mul(w),
+            "ref_fps too small: len {} < required {}",
+            ref_fps.len(),
+            n_ref.saturating_mul(w)
+        );
+
+        let mut union_mask = vec![0u64; w];
+        let mut b_min_e = u32::MAX;
+        let mut b_max_e = 0u32;
+        let mut has_active_refs = false;
+
+        if w > 0 && n_ref > 0 {
+            let tail_mask = tail_word_mask(n_bits);
+            for i in 0..n_ref {
+                let row = &ref_fps[i * w..(i + 1) * w];
+                let pc = popcount_packed(row, n_bits);
+                if pc == 0 {
+                    // `empty_ref_never_matches_active`: empty references never match active thresholds.
+                    continue;
+                }
+                has_active_refs = true;
+                if pc < b_min_e {
+                    b_min_e = pc;
+                }
+                if pc > b_max_e {
+                    b_max_e = pc;
+                }
+                for wi in 0..(w - 1) {
+                    union_mask[wi] |= row[wi];
+                }
+                union_mask[w - 1] |= row[w - 1] & tail_mask;
+            }
+        }
+        if !has_active_refs {
+            b_min_e = 1;
+            b_max_e = 0;
+        }
+
+        // Empty exclusion set `E` can never have a matching witness (`exclusion_edge_cases`).
+        if n_ref == 0 {
+            return UnionExclusionFilter {
+                n_bits,
+                w,
+                radius,
+                union_mask,
+                b_min_e: 1,
+                b_max_e: 0,
+                has_active_refs: false,
+                p_lo: 1,
+                q_lo: 1,
+                strict,
+                always_matches: false,
+                never_matches: true,
+                min_atoms: 0,
+            };
+        }
+
+        // Classify threshold (`MatchSpec::classify` parity, 0-ULP safe for `f64`).
+        const Q_F64: u64 = 1u64 << 52;
+        let (always_matches, mut never_matches, p_lo, q_lo) = if use_rational {
+            if q == 0 {
+                (false, true, 1, 1)
+            } else if strict {
+                if p >= q {
+                    (false, true, 1, 1)
+                } else {
+                    (false, false, p, q)
+                }
+            } else if p > q {
+                (false, true, 1, 1)
+            } else if p == 0 {
+                (true, false, 0, 1)
+            } else {
+                (false, false, p, q)
+            }
+        } else if tau.is_nan() {
+            (false, true, 1, 1)
+        } else if strict {
+            if tau >= 1.0 {
+                (false, true, 1, 1)
+            } else if tau < 0.0 {
+                (true, false, 0, 1)
+            } else if tau == 0.0 {
+                (false, false, 0, 1)
+            } else {
+                let tau_lo = f64::from_bits(tau.to_bits().saturating_sub(1));
+                let p_est = (tau_lo * (Q_F64 as f64)).floor().clamp(0.0, Q_F64 as f64) as u64;
+                (false, false, p_est, Q_F64)
+            }
+        } else if tau > 1.0 {
+            (false, true, 1, 1)
+        } else if tau <= 0.0 {
+            (true, false, 0, 1)
+        } else if tau == 1.0 {
+            // For all `u32` fingerprint sizes (`u < 2^33 << 2^52`), `c / u == 1.0` in IEEE-754 iff `c == u`.
+            (false, false, 1, 1)
+        } else {
+            let tau_lo = f64::from_bits(tau.to_bits().saturating_sub(1));
+            let p_est = (tau_lo * (Q_F64 as f64)).floor().clamp(0.0, Q_F64 as f64) as u64;
+            (false, false, p_est, Q_F64)
+        };
+
+        // For an active threshold, if every reference in `E` is empty (`E_active = ∅`), nothing can match
+        // (`empty_active_set_never_matches`).
+        if !always_matches && !never_matches && !has_active_refs {
+            never_matches = true;
+        }
+
+        // Exact `atomCount_upper_bound_prune_sound` minimum atom count (`0` if inactive).
+        let min_atoms = if always_matches || never_matches {
+            0
+        } else {
+            let p128 = p_lo as u128;
+            let q128 = q_lo as u128;
+            let bmin128 = b_min_e as u128;
+            let a_min = if strict {
+                (p128 * bmin128) / q128 + 1
+            } else {
+                ((p128 * bmin128 + q128 - 1) / q128).max(1)
+            };
+            let r128 = radius as u128;
+            let atoms_min = (a_min + r128) / (r128 + 1);
+            atoms_min.min(usize::MAX as u128) as usize
+        };
+
+        UnionExclusionFilter {
+            n_bits,
+            w,
+            radius,
+            union_mask,
+            b_min_e,
+            b_max_e,
+            has_active_refs,
+            p_lo,
+            q_lo,
+            strict,
+            always_matches,
+            never_matches,
+            min_atoms,
+        }
+    }
+
+    /// Exact zero-false-negative progressive pruning check after Morgan round `k` (`0 <= k <= radius`),
+    /// certified by `unionMask_progressive_prune_sound` and `popcount_progressive_prune_sound`.
+    ///
+    /// Uses overflow-free `u128` cross-multiplication with zero floating-point division.
+    #[inline(always)]
+    pub fn can_prune_round(&self, k: u32, pop_k: u32, hit_k: u32, n_alive_k: u32) -> bool {
+        if self.never_matches {
+            return true;
+        }
+        if self.always_matches {
+            return false;
+        }
+
+        let rem_rounds = self.radius.saturating_sub(k);
+        let delta = (rem_rounds as u64).saturating_mul(n_alive_k as u64);
+        let hit_clamped = hit_k.min(pop_k);
+        let miss_k = (pop_k - hit_clamped) as u64;
+        let p128 = self.p_lo as u128;
+        let q128 = self.q_lo as u128;
+
+        // 1. Popcount upper bound (`popcount_progressive_prune_sound`):
+        //    `T(A_R, r) <= b_max_e / pop_k`.
+        let lhs_hi = q128 * (self.b_max_e as u128);
+        let rhs_hi = p128 * (pop_k as u128);
+        if if self.strict { lhs_hi <= rhs_hi } else { lhs_hi < rhs_hi } {
+            return true;
+        }
+
+        // 2. Popcount lower bound (`popcount_progressive_prune_sound`):
+        //    `T(A_R, r) <= (pop_k + delta) / b_min_e`.
+        let max_pop_final = (pop_k as u64).saturating_add(delta);
+        let lhs_lo = q128 * (max_pop_final as u128);
+        let rhs_lo = p128 * (self.b_min_e as u128);
+        if if self.strict { lhs_lo <= rhs_lo } else { lhs_lo < rhs_lo } {
+            return true;
+        }
+
+        // 3. Union-Mask `U_E` intersection upper bound & miss lower bound
+        //    (`unionMask_progressive_prune_sound`, tightened with `b_min_e` and `pop_k`):
+        //    `c <= c_max = min(b_max_e, hit_k + delta)`, `u >= max(pop_k, max(c_max, b_min_e) + miss_k)`.
+        let c_max = (hit_clamped as u64)
+            .saturating_add(delta)
+            .min(self.b_max_e as u64);
+        if c_max == 0 {
+            return true;
+        }
+        let u_lb1 = c_max.max(self.b_min_e as u64).saturating_add(miss_k);
+        let u_lb2 = (pop_k as u64).saturating_add((self.b_min_e as u64).saturating_sub(c_max));
+        let u_lb = u_lb1.max(u_lb2);
+        let lhs_u = q128 * (c_max as u128);
+        let rhs_u = p128 * (u_lb as u128);
+        if self.strict { lhs_u <= rhs_u } else { lhs_u < rhs_u }
+    }
+
+    /// Exact zero-false-negative pruning check on a completed fingerprint with popcount `pop` and
+    /// `hit = popcount(fp & union_mask)` (`k = radius, delta = 0`).
+    #[inline(always)]
+    pub fn can_prune_final(&self, pop: u32, hit: u32) -> bool {
+        if self.never_matches {
+            return true;
+        }
+        if self.always_matches {
+            return false;
+        }
+        let hit_clamped = hit.min(pop);
+        let c_max = (hit_clamped as u64).min(self.b_max_e as u64);
+        if c_max == 0 {
+            return true;
+        }
+        let p128 = self.p_lo as u128;
+        let q128 = self.q_lo as u128;
+
+        // Exact final union lower bound: for any `r in E_active`,
+        // `u = pop + b - c >= max(pop, pop + b_min_e - c_max)`.
+        let u_lb = (pop as u64).saturating_add((self.b_min_e as u64).saturating_sub(c_max));
+        let lhs = q128 * (c_max as u128);
+        let rhs = p128 * (u_lb as u128);
+        if self.strict { lhs <= rhs } else { lhs < rhs }
+    }
+
+    /// Convenience check for an already-packed fingerprint (e.g. after `Complete(pop)` or RDKit fallback):
+    /// computes `hit = popcount(fp_words & union_mask)` via hardware `POPCNT` and calls `can_prune_final`.
+    #[inline]
+    pub fn can_prune_fp(&self, fp_words: &[u64], pop: u32) -> bool {
+        if self.never_matches {
+            return true;
+        }
+        if self.always_matches {
+            return false;
+        }
+        let len = self.w.min(fp_words.len());
+        let mut hit = 0u32;
+        for wi in 0..len {
+            hit += (fp_words[wi] & self.union_mask[wi]).count_ones();
+        }
+        self.can_prune_final(pop, hit)
+    }
+}
+
+/// Unrolled word-level `(popcount(words), popcount(words & union_mask))` (`packed_diff_exact`).
+/// Keeps `BitEmitter::emit` 100% branchless with zero random `union_mask` loads in the inner loop!
+#[inline]
+fn count_pop_and_hit(words: &[u64], union_mask: &[u64]) -> (u32, u32) {
+    let n = words.len().min(union_mask.len());
+    let mut pop0 = 0u32;
+    let mut pop1 = 0u32;
+    let mut hit0 = 0u32;
+    let mut hit1 = 0u32;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let w0 = words[i];
+        let w1 = words[i + 1];
+        let w2 = words[i + 2];
+        let w3 = words[i + 3];
+        pop0 += w0.count_ones() + w2.count_ones();
+        pop1 += w1.count_ones() + w3.count_ones();
+        hit0 += (w0 & union_mask[i]).count_ones() + (w2 & union_mask[i + 2]).count_ones();
+        hit1 += (w1 & union_mask[i + 1]).count_ones() + (w3 & union_mask[i + 3]).count_ones();
+        i += 4;
+    }
+    let mut pop = pop0 + pop1;
+    let mut hit = hit0 + hit1;
+    while i < n {
+        let wi = words[i];
+        pop += wi.count_ones();
+        hit += (wi & union_mask[i]).count_ones();
+        i += 1;
+    }
+    (pop, hit)
+}
+
+/// Optimized progressive power-of-2 emitter: branchless 1-instruction `emit` + unrolled
+/// hardware `POPCNT` word-level `(pop_k, hit_k)` check at round boundaries.
+struct ProgressivePow2Emitter<'a> {
+    words: &'a mut [u64],
+    filter: &'a UnionExclusionFilter,
+    mask: u32,
+}
+
+impl BitEmitter for ProgressivePow2Emitter<'_> {
+    #[inline(always)]
+    fn emit(&mut self, fid: u32) {
+        let bit = (fid & self.mask) as usize;
+        self.words[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline(always)]
+    fn check_early_abort(&self, k: u32, n_alive_k: u32) -> Option<MorganFilterOutcome> {
+        let (pop_k, hit_k) = count_pop_and_hit(self.words, &self.filter.union_mask);
+        if self.filter.can_prune_round(k, pop_k, hit_k, n_alive_k) {
+            Some(if k == 0 {
+                MorganFilterOutcome::PrunedR0
+            } else {
+                MorganFilterOutcome::PrunedR1
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Optimized progressive general-`n_bits` emitter: branchless `emit` + unrolled `POPCNT` checks.
+struct ProgressiveGenEmitter<'a> {
+    words: &'a mut [u64],
+    filter: &'a UnionExclusionFilter,
+    n_bits: u32,
+}
+
+impl BitEmitter for ProgressiveGenEmitter<'_> {
+    #[inline(always)]
+    fn emit(&mut self, fid: u32) {
+        let bit = (fid % self.n_bits) as usize;
+        self.words[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline(always)]
+    fn check_early_abort(&self, k: u32, n_alive_k: u32) -> Option<MorganFilterOutcome> {
+        let (pop_k, hit_k) = count_pop_and_hit(self.words, &self.filter.union_mask);
+        if self.filter.can_prune_round(k, pop_k, hit_k, n_alive_k) {
+            Some(if k == 0 {
+                MorganFilterOutcome::PrunedR0
+            } else {
+                MorganFilterOutcome::PrunedR1
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Pure scalar `BACKEND_ALGO` progressive emitter computing `hit_k` and `pop_k` directly from
+/// packed words (`packed_diff_exact` in `MorganProgressive.lean`).
+struct ProgressiveAlgoEmitter<'a> {
+    words: &'a mut [u64],
+    filter: &'a UnionExclusionFilter,
+    n_bits: u32,
+}
+
+impl BitEmitter for ProgressiveAlgoEmitter<'_> {
+    #[inline(always)]
+    fn emit(&mut self, fid: u32) {
+        let bit = (fid % self.n_bits) as usize;
+        self.words[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline]
+    fn check_early_abort(&self, k: u32, n_alive_k: u32) -> Option<MorganFilterOutcome> {
+        let mut pop_k = 0u32;
+        let mut hit_k = 0u32;
+        for wi in 0..self.words.len() {
+            let word = self.words[wi];
+            pop_k += word.count_ones();
+            hit_k += (word & self.filter.union_mask[wi]).count_ones();
+        }
+        if self.filter.can_prune_round(k, pop_k, hit_k, n_alive_k) {
+            Some(if k == 0 {
+                MorganFilterOutcome::PrunedR0
+            } else {
+                MorganFilterOutcome::PrunedR1
+            })
+        } else {
+            None
+        }
+    }
 }
 
 struct PackedPow2Emitter<'a> {
@@ -1009,7 +1456,7 @@ fn morgan_small64_opt<E: BitEmitter>(
     radius: u32,
     scratch: &mut MorganScratch,
     emitter: &mut E,
-) {
+) -> Option<MorganFilterOutcome> {
     let n = mol.atoms.len();
     debug_assert!(n > 0 && n <= 64 && mol.bonds.len() <= 64);
 
@@ -1144,13 +1591,18 @@ fn morgan_small64_opt<E: BitEmitter>(
 
     // 3. Emit radius-0 connectivity invariants
     let mut invs_a = [0u32; 64];
+    let mut n_alive_0 = 0u32;
     for i in 0..n {
         let inv = init_atom_invariant(&mol.atoms[i], ((in_ring_mask >> i) & 1) != 0);
         invs_a[i] = inv;
         emitter.emit(inv);
+        n_alive_0 += (adj_off[i + 1] > adj_off[i]) as u32;
+    }
+    if let Some(ab) = emitter.check_early_abort(0, if radius == 0 { 0 } else { n_alive_0 }) {
+        return Some(ab);
     }
     if radius == 0 || valid_edges == 0 {
-        return;
+        return None;
     }
 
     // 4. O(N) Zero-Sort Hash-Slot Tournament Circular Rounds
@@ -1203,8 +1655,14 @@ fn morgan_small64_opt<E: BitEmitter>(
         for &idx in &novel_slots[..n_novel] {
             emitter.emit(scratch.seen64.slots[idx].winner_s);
         }
-        if radius == 1 || n_novel == 0 {
-            return;
+        if radius == 1 {
+            return None;
+        }
+        if let Some(ab) = emitter.check_early_abort(1, n_novel as u32) {
+            return Some(ab);
+        }
+        if n_novel == 0 {
+            return None;
         }
     }
 
@@ -1256,7 +1714,7 @@ fn morgan_small64_opt<E: BitEmitter>(
             for &idx in &novel_slots[..n_novel] {
                 emitter.emit(scratch.seen64.slots[idx].winner_s);
             }
-            return;
+            return None;
         } else {
             for v in 0..n {
                 if ((dead_mask >> v) & 1) != 0 {
@@ -1304,13 +1762,17 @@ fn morgan_small64_opt<E: BitEmitter>(
             for &idx in &novel_slots[..n_novel] {
                 emitter.emit(scratch.seen64.slots[idx].winner_s);
             }
+            if let Some(ab) = emitter.check_early_abort(layer + 1, n_novel as u32) {
+                return Some(ab);
+            }
             if n_novel == 0 {
-                return;
+                return None;
             }
             std::mem::swap(&mut cur_invs, &mut nxt_invs);
             std::mem::swap(&mut cur_nh, &mut nxt_nh);
         }
     }
+    None
 }
 
 /// Optimized `N > 64, E <= 64` single-`u64` bond-mask circular rounds (`BACKEND_OPT`).
@@ -1319,7 +1781,7 @@ fn morgan_rounds_u64_opt<E: BitEmitter>(
     radius: u32,
     scratch: &mut MorganScratch,
     emitter: &mut E,
-) {
+) -> Option<MorganFilterOutcome> {
     scratch.dead.clear();
     scratch.dead.resize(n, false);
     scratch.round_invs.resize(n, 0);
@@ -1364,8 +1826,14 @@ fn morgan_rounds_u64_opt<E: BitEmitter>(
         for &idx in &scratch.novel_slots64 {
             emitter.emit(scratch.seen64.slots[idx].winner_s);
         }
-        if radius == 1 || scratch.novel_slots64.is_empty() {
-            return;
+        if radius == 1 {
+            return None;
+        }
+        if let Some(ab) = emitter.check_early_abort(1, scratch.novel_slots64.len() as u32) {
+            return Some(ab);
+        }
+        if scratch.novel_slots64.is_empty() {
+            return None;
         }
         std::mem::swap(&mut scratch.invs, &mut scratch.round_invs);
         std::mem::swap(&mut scratch.nh64, &mut scratch.round_nh64);
@@ -1431,12 +1899,19 @@ fn morgan_rounds_u64_opt<E: BitEmitter>(
         for &idx in &scratch.novel_slots64 {
             emitter.emit(scratch.seen64.slots[idx].winner_s);
         }
-        if is_last || scratch.novel_slots64.is_empty() {
-            return;
+        if is_last {
+            return None;
+        }
+        if let Some(ab) = emitter.check_early_abort(layer + 1, scratch.novel_slots64.len() as u32) {
+            return Some(ab);
+        }
+        if scratch.novel_slots64.is_empty() {
+            return None;
         }
         std::mem::swap(&mut scratch.invs, &mut scratch.round_invs);
         std::mem::swap(&mut scratch.nh64, &mut scratch.round_nh64);
     }
+    None
 }
 
 /// Pure scalar `E <= 64` circular rounds (`BACKEND_ALGO`).
@@ -1445,7 +1920,7 @@ fn morgan_rounds_u64_algo<E: BitEmitter>(
     radius: u32,
     scratch: &mut MorganScratch,
     emitter: &mut E,
-) {
+) -> Option<MorganFilterOutcome> {
     scratch.dead.clear();
     scratch.dead.resize(n, false);
     scratch.nh64.clear();
@@ -1483,19 +1958,31 @@ fn morgan_rounds_u64_algo<E: BitEmitter>(
         if scratch.cands64.is_empty() {
             break;
         }
+        let is_last = layer + 1 == radius;
         scratch
             .cands64
             .sort_unstable_by(|a, b| a.s.cmp(&b.s).then_with(|| a.nh.cmp(&b.nh)).then_with(|| a.v.cmp(&b.v)));
+        let mut n_inserted = 0u32;
         for c in &scratch.cands64 {
             if all_nh.insert(c.nh) {
                 emitter.emit(c.s);
+                n_inserted += 1;
             } else {
                 scratch.dead[c.v as usize] = true;
             }
         }
-        std::mem::swap(&mut scratch.invs, &mut scratch.round_invs);
-        std::mem::swap(&mut scratch.nh64, &mut scratch.round_nh64);
+        if !is_last {
+            if let Some(ab) = emitter.check_early_abort(layer + 1, n_inserted) {
+                return Some(ab);
+            }
+            if n_inserted == 0 {
+                return None;
+            }
+            std::mem::swap(&mut scratch.invs, &mut scratch.round_invs);
+            std::mem::swap(&mut scratch.nh64, &mut scratch.round_nh64);
+        }
     }
+    None
 }
 
 /// `64 < E <= 128` `u128` bond-mask circular rounds (`BACKEND_OPT` & `BACKEND_ALGO`).
@@ -1505,7 +1992,7 @@ fn morgan_rounds_u128<E: BitEmitter>(
     use_opt: bool,
     scratch: &mut MorganScratch,
     emitter: &mut E,
-) {
+) -> Option<MorganFilterOutcome> {
     scratch.dead.clear();
     scratch.dead.resize(n, false);
     scratch.nh128.clear();
@@ -1575,13 +2062,14 @@ fn morgan_rounds_u128<E: BitEmitter>(
         }
 
         if scratch.cands128.is_empty() {
-            return;
+            return None;
         }
         if scratch.cands128.len() > 1 {
             scratch
                 .cands128
                 .sort_unstable_by(|a, b| a.s.cmp(&b.s).then_with(|| a.nh.cmp(&b.nh)).then_with(|| a.v.cmp(&b.v)));
         }
+        let mut n_inserted = 0u32;
         for c in &scratch.cands128 {
             let inserted = if use_opt {
                 scratch.seen128.insert(c.nh)
@@ -1590,15 +2078,23 @@ fn morgan_rounds_u128<E: BitEmitter>(
             };
             if inserted {
                 emitter.emit(c.s);
+                n_inserted += 1;
             } else if !is_last {
                 scratch.dead[c.v as usize] = true;
             }
         }
         if !is_last {
+            if let Some(ab) = emitter.check_early_abort(layer + 1, n_inserted) {
+                return Some(ab);
+            }
+            if n_inserted == 0 {
+                return None;
+            }
             std::mem::swap(&mut scratch.invs, &mut scratch.round_invs);
             std::mem::swap(&mut scratch.nh128, &mut scratch.round_nh128);
         }
     }
+    None
 }
 
 /// General `E > 128` multi-word flat bitmask circular rounds (macrocycles & large polymers).
@@ -1609,7 +2105,7 @@ fn morgan_rounds_wide<E: BitEmitter>(
     use_opt: bool,
     scratch: &mut MorganScratch,
     emitter: &mut E,
-) {
+) -> Option<MorganFilterOutcome> {
     let bw = (max_eidx_plus_one + 63) / 64;
     let total_words = n * bw;
 
@@ -1663,7 +2159,7 @@ fn morgan_rounds_wide<E: BitEmitter>(
         }
 
         if scratch.cands_wide.is_empty() {
-            return;
+            return None;
         }
         let round_nh = &scratch.round_nh_wide;
         scratch.cands_wide.sort_unstable_by(|a, b| {
@@ -1680,34 +2176,45 @@ fn morgan_rounds_wide<E: BitEmitter>(
                 .then_with(|| a.v.cmp(&b.v))
         });
 
+        let mut n_inserted = 0u32;
         for c in &scratch.cands_wide {
             let vo = (c.v as usize) * bw;
             let key = scratch.round_nh_wide[vo..vo + bw].to_vec();
             if all_nh.insert(key) {
                 emitter.emit(c.s);
+                n_inserted += 1;
             } else if !is_last {
                 scratch.dead[c.v as usize] = true;
             }
         }
         if !is_last {
+            if let Some(ab) = emitter.check_early_abort(layer + 1, n_inserted) {
+                return Some(ab);
+            }
+            if n_inserted == 0 {
+                return None;
+            }
             std::mem::swap(&mut scratch.invs, &mut scratch.round_invs);
             std::mem::swap(&mut scratch.nh_wide, &mut scratch.round_nh_wide);
         }
     }
+    None
 }
 
 /// Core generic Morgan driver dispatching to the exact bitmask specialization (`E <= 64`,
 /// `E <= 128`, `E > 128`) and emitting directly into `emitter`.
+/// Returns `Some(early_abort)` if `emitter.check_early_abort` proved no reference can match,
+/// or `None` once all `radius` rounds completed.
 fn morgan_core_emit<E: BitEmitter>(
     mol: &ParsedMol,
     radius: u32,
     scratch: &mut MorganScratch,
     backend: u32,
     emitter: &mut E,
-) {
+) -> Option<MorganFilterOutcome> {
     let n = mol.atoms.len();
     if n == 0 {
-        return;
+        return emitter.check_early_abort(0, 0);
     }
 
     // Fast O(V) path for bondless molecules (single atoms, disconnected ionic salts).
@@ -1715,7 +2222,7 @@ fn morgan_core_emit<E: BitEmitter>(
         for atom in &mol.atoms {
             emitter.emit(init_atom_invariant(atom, false));
         }
-        return;
+        return emitter.check_early_abort(0, 0);
     }
 
     let eff = resolve_backend(backend);
@@ -1723,8 +2230,7 @@ fn morgan_core_emit<E: BitEmitter>(
 
     // Fast L1-stack path for `N <= 64 && E <= 64` (covers >99% of drug-like molecules).
     if use_opt && n <= 64 && mol.bonds.len() <= 64 {
-        morgan_small64_opt(mol, radius, scratch, emitter);
-        return;
+        return morgan_small64_opt(mol, radius, scratch, emitter);
     }
 
     let valid_edges = scratch.build_csr(n, &mol.bonds);
@@ -1735,34 +2241,124 @@ fn morgan_core_emit<E: BitEmitter>(
     // Emit radius-0 initial connectivity invariants.
     scratch.invs.clear();
     scratch.invs.reserve(n);
+    let mut n_alive_0 = 0u32;
     for (i, atom) in mol.atoms.iter().enumerate() {
         let inv = init_atom_invariant(atom, scratch.in_ring[i]);
         scratch.invs.push(inv);
         emitter.emit(inv);
+        n_alive_0 += (scratch.adj_off[i + 1] > scratch.adj_off[i]) as u32;
     }
 
+    if let Some(ab) = emitter.check_early_abort(0, if radius == 0 { 0 } else { n_alive_0 }) {
+        return Some(ab);
+    }
     if radius == 0 || valid_edges == 0 {
-        return;
+        return None;
     }
 
     // Note: `eidx` stored in `HalfEdge` is the index in `mol.bonds` (`0..mol.bonds.len()`).
     let max_e = mol.bonds.len();
     if max_e <= 64 {
         if use_opt {
-            morgan_rounds_u64_opt(n, radius, scratch, emitter);
+            morgan_rounds_u64_opt(n, radius, scratch, emitter)
         } else {
-            morgan_rounds_u64_algo(n, radius, scratch, emitter);
+            morgan_rounds_u64_algo(n, radius, scratch, emitter)
         }
     } else if max_e <= 128 {
-        morgan_rounds_u128(n, radius, use_opt, scratch, emitter);
+        morgan_rounds_u128(n, radius, use_opt, scratch, emitter)
     } else {
-        morgan_rounds_wide(n, max_e, radius, use_opt, scratch, emitter);
+        morgan_rounds_wide(n, max_e, radius, use_opt, scratch, emitter)
     }
 }
 
 // ============================================================================
 // 7. Public Safe Rust APIs (Direct-to-Packed, Permuted Fusion, Graph & Batch)
 // ============================================================================
+
+/// Generate a packed RDKit Morgan fingerprint with Lean-4-verified progressive Union-Mask (`U_E`)
+/// early abort at AtomCount, Round 0 (`PrunedR0`), and Round 1+ (`PrunedR1`), guaranteeing
+/// zero false negatives across all references in `E` (`MorganProgressive.lean`).
+///
+/// When returning `MorganFilterOutcome::Complete(pop)`, `out_words[..filter.w]` contains the exact
+/// full packed Morgan fingerprint with exact popcount `pop`. When returning any `Pruned*` variant,
+/// the molecule is provably below threshold against every reference in `E` (`out_words` may hold a
+/// partial prefix).
+pub fn morgan_fp_or_early_reject(
+    mol: &ParsedMol,
+    filter: &UnionExclusionFilter,
+    out_words: &mut [u64],
+    scratch: &mut MorganScratch,
+    backend: u32,
+) -> MorganFilterOutcome {
+    if filter.never_matches {
+        return MorganFilterOutcome::PrunedAtomCount;
+    }
+    if filter.min_atoms > 0 && mol.atoms.len() < filter.min_atoms {
+        return MorganFilterOutcome::PrunedAtomCount;
+    }
+    let n_bits = filter.n_bits;
+    let w = filter.w;
+    if n_bits == 0 {
+        return if filter.always_matches {
+            MorganFilterOutcome::Complete(0)
+        } else {
+            MorganFilterOutcome::PrunedAtomCount
+        };
+    }
+    assert!(
+        out_words.len() >= w,
+        "out_words too small: len {} < required {}",
+        out_words.len(),
+        w
+    );
+    out_words[..w].fill(0);
+
+    if mol.atoms.is_empty() {
+        return if filter.always_matches {
+            MorganFilterOutcome::Complete(0)
+        } else {
+            MorganFilterOutcome::PrunedAtomCount
+        };
+    }
+
+    let eff = resolve_backend(backend);
+    if eff == BACKEND_OPT {
+        if n_bits.is_power_of_two() {
+            let mut emitter = ProgressivePow2Emitter {
+                words: &mut out_words[..w],
+                filter,
+                mask: n_bits - 1,
+            };
+            if let Some(ab) = morgan_core_emit(mol, filter.radius, scratch, eff, &mut emitter) {
+                return ab;
+            }
+            let pop = popcount_packed(&out_words[..w], n_bits);
+            MorganFilterOutcome::Complete(pop)
+        } else {
+            let mut emitter = ProgressiveGenEmitter {
+                words: &mut out_words[..w],
+                filter,
+                n_bits,
+            };
+            if let Some(ab) = morgan_core_emit(mol, filter.radius, scratch, eff, &mut emitter) {
+                return ab;
+            }
+            let pop = popcount_packed(&out_words[..w], n_bits);
+            MorganFilterOutcome::Complete(pop)
+        }
+    } else {
+        let mut emitter = ProgressiveAlgoEmitter {
+            words: &mut out_words[..w],
+            filter,
+            n_bits,
+        };
+        if let Some(ab) = morgan_core_emit(mol, filter.radius, scratch, eff, &mut emitter) {
+            return ab;
+        }
+        let pop = popcount_packed(&out_words[..w], n_bits);
+        MorganFilterOutcome::Complete(pop)
+    }
+}
 
 /// Generate an exact RDKit Morgan/ECFP circular bit-fingerprint from a parsed molecular graph,
 /// writing directly into packed 64-bit little-endian words `out_words[0..words_for_bits(n_bits)]`.
@@ -3281,5 +3877,419 @@ mod tests {
         assert_eq!(st_algo, st_opt_mt);
         assert_eq!(fps_algo, fps_opt_1t);
         assert_eq!(fps_algo, fps_opt_mt);
+    }
+
+    // ---- Wave 4: UnionExclusionFilter & Progressive Early-Abort Tests (`MorganProgressive.lean`) ----
+
+    fn exact_tanimoto_matches(
+        a: &[u64],
+        b: &[u64],
+        n_bits: u32,
+        tau: f64,
+        p: u64,
+        q: u64,
+        use_rational: bool,
+        strict: bool,
+    ) -> bool {
+        let w = words_for_bits(n_bits);
+        let mask = tail_word_mask(n_bits);
+        let mut pa = 0u32;
+        let mut pb = 0u32;
+        let mut c = 0u32;
+        for wi in 0..w {
+            let mut wa = a[wi];
+            let mut wb = b[wi];
+            if wi + 1 == w {
+                wa &= mask;
+                wb &= mask;
+            }
+            pa += wa.count_ones();
+            pb += wb.count_ones();
+            c += (wa & wb).count_ones();
+        }
+        let u = (pa + pb - c) as u64;
+        if use_rational {
+            if q == 0 {
+                return false;
+            }
+            if u == 0 {
+                return if strict { false } else { p == 0 };
+            }
+            let lhs = (c as u128) * (q as u128);
+            let rhs = (p as u128) * (u as u128);
+            if strict { lhs > rhs } else { lhs >= rhs }
+        } else {
+            if tau.is_nan() {
+                return false;
+            }
+            let sim = if u == 0 { 0.0 } else { (c as f64) / (u as f64) };
+            if strict { sim > tau } else { sim >= tau }
+        }
+    }
+
+    #[test]
+    fn test_union_filter_edge_cases() {
+        let w = words_for_bits(2048);
+        let empty_fp = vec![0u64; w];
+        let mut one_fp = vec![0u64; w];
+        one_fp[0] = 0x00ff_ffff_u64; // popcount = 24
+
+        // 1. Empty exclusion set E (n_ref == 0) NEVER matches, even at tau <= 0!
+        for &(tau, strict) in &[(-1.0, false), (0.0, false), (0.0, true), (0.7, false)] {
+            let f = UnionExclusionFilter::build(&[], 0, 2048, 2, tau, 0, 1, false, strict);
+            assert!(f.never_matches);
+            assert!(!f.always_matches);
+            assert!(!f.has_active_refs);
+            assert_eq!(f.min_atoms, 0);
+            assert!(f.can_prune_round(0, 24, 24, 10));
+            assert!(f.can_prune_final(24, 24));
+        }
+
+        // 2. Non-empty E containing ONLY empty FP:
+        //    - tau = 0.0, !strict -> always_matches (T(A, 0) = 0.0 >= 0.0)
+        //    - tau = 0.0, strict  -> never_matches (empty_active_set_never_matches)
+        //    - tau = 0.5, !strict -> never_matches (empty_active_set_never_matches)
+        let f_always = UnionExclusionFilter::build(&empty_fp, 1, 2048, 2, 0.0, 0, 1, false, false);
+        assert!(f_always.always_matches);
+        assert!(!f_always.never_matches);
+        assert_eq!(f_always.min_atoms, 0);
+        assert!(!f_always.can_prune_round(0, 0, 0, 0));
+
+        let f_strict_zero = UnionExclusionFilter::build(&empty_fp, 1, 2048, 2, 0.0, 0, 1, false, true);
+        assert!(f_strict_zero.never_matches);
+        assert!(!f_strict_zero.always_matches);
+
+        let f_active_empty = UnionExclusionFilter::build(&empty_fp, 1, 2048, 2, 0.5, 0, 1, false, false);
+        assert!(f_active_empty.never_matches);
+
+        // 3. Mixed empty + non-empty E: empty ref ignored for b_min_e / U_E
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&empty_fp);
+        mixed.extend_from_slice(&one_fp);
+        let f_mix = UnionExclusionFilter::build(&mixed, 2, 2048, 2, 0.85, 0, 1, false, false);
+        assert!(f_mix.has_active_refs);
+        assert!(!f_mix.never_matches);
+        assert!(!f_mix.always_matches);
+        assert_eq!(f_mix.b_min_e, 24);
+        assert_eq!(f_mix.b_max_e, 24);
+        // a_min = ceil(0.85 * 24) = 21 -> min_atoms = ceil(21 / 3) = 7
+        assert_eq!(f_mix.min_atoms, 7);
+
+        // 4. NaN / out-of-range / rational q=0 / tau=1.0 strict & non-strict
+        let f_nan = UnionExclusionFilter::build(&one_fp, 1, 2048, 2, f64::NAN, 0, 1, false, false);
+        assert!(f_nan.never_matches);
+        let f_gt1 = UnionExclusionFilter::build(&one_fp, 1, 2048, 2, 1.0001, 0, 1, false, false);
+        assert!(f_gt1.never_matches);
+        let f_eq1_strict = UnionExclusionFilter::build(&one_fp, 1, 2048, 2, 1.0, 0, 1, false, true);
+        assert!(f_eq1_strict.never_matches);
+        let f_eq1 = UnionExclusionFilter::build(&one_fp, 1, 2048, 2, 1.0, 0, 1, false, false);
+        assert!(!f_eq1.never_matches);
+        assert_eq!((f_eq1.p_lo, f_eq1.q_lo), (1, 1));
+        assert_eq!(f_eq1.min_atoms, 8); // ceil(24 / 3) = 8
+        assert!(f_eq1.can_prune_round(0, 10, 9, 10)); // even 1 miss bit prunes at tau=1.0!
+        assert!(!f_eq1.can_prune_round(0, 10, 10, 10)); // 0 miss bits + enough room -> keep!
+
+        let f_q0 = UnionExclusionFilter::build(&one_fp, 1, 2048, 2, 0.0, 1, 0, true, false);
+        assert!(f_q0.never_matches);
+        let f_neg_strict = UnionExclusionFilter::build(&one_fp, 1, 2048, 2, -0.01, 0, 1, false, true);
+        assert!(f_neg_strict.always_matches);
+    }
+
+    #[test]
+    fn test_progressive_zero_false_negatives_and_algo_opt_parity() {
+        let mut smi_scratch = SmilesScratch::new();
+        let mut morgan_scratch = MorganScratch::new();
+        let smis: &[&[u8]] = &[
+            b"",
+            b"C",
+            b"CO",
+            b"CCO",
+            b"CC(=O)O",
+            b"c1ccccc1",
+            b"c1ccccc1O",
+            b"c1ccccc1C",
+            b"c1ccccc1Cc2ccccc2",
+            b"CC(=O)Oc1ccccc1C(=O)O",
+            b"CC(=O)Nc1ccc(O)cc1",
+            b"Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+            b"CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+            b"CCO.[Na+].[Cl-]",
+            b"CCCCCCCCCCCC",
+            b"c1ccc2ccccc2c1",
+            b"c1ccc2[nH]ccc2c1",
+            b"O=C(O)CCCCCCCCCC",
+            b"C1CCC2(CC1)CCCC2",
+            b"c1ccncc1",
+        ];
+
+        let mut mols = Vec::new();
+        for &s in smis {
+            let mut m = ParsedMol::new();
+            let st = parse_smiles_into(s, &mut m, &mut smi_scratch);
+            assert_eq!(st, ParseStatus::Ok, "failed to parse {:?}", std::str::from_utf8(s));
+            mols.push(m);
+        }
+
+        // Test across pow2 (2048) and non-pow2 (1000), radii {0, 1, 2, 3}, f64 & rational, strict & non-strict
+        for &(n_bits, radius) in &[(2048u32, 0u32), (2048, 1), (2048, 2), (2048, 3), (1000, 2)] {
+            let w = words_for_bits(n_bits);
+            let mut all_fps = vec![0u64; mols.len() * w];
+            for (i, m) in mols.iter().enumerate() {
+                morgan_fp_into(
+                    m,
+                    radius,
+                    n_bits,
+                    &mut all_fps[i * w..(i + 1) * w],
+                    &mut morgan_scratch,
+                    BACKEND_OPT,
+                );
+            }
+
+            // Build multiple exclusion subsets E (singleton, small cluster, mixed with empty)
+            let ref_sets: &[&[usize]] = &[&[9], &[9, 10, 11], &[0, 9, 12], &[5, 6, 7], &[1]];
+            let configs: &[(f64, u64, u64, bool, bool)] = &[
+                (0.0, 0, 1, false, false),
+                (0.0, 0, 1, false, true),
+                (0.25, 0, 1, false, false),
+                (0.50, 0, 1, false, false),
+                (0.50, 0, 1, false, true),
+                (0.70, 0, 1, false, false),
+                (0.85, 0, 1, false, false),
+                (0.85, 0, 1, false, true),
+                (1.0, 0, 1, false, false),
+                (1.0, 0, 1, false, true),
+                (0.0, 3, 4, true, false),
+                (0.0, 3, 4, true, true),
+            ];
+
+            let mut saw_atom_prune = false;
+            let mut saw_r0_prune = false;
+            let mut saw_r1_prune = false;
+
+            for &refs in ref_sets {
+                let mut ref_buf = Vec::with_capacity(refs.len() * w);
+                for &ri in refs {
+                    ref_buf.extend_from_slice(&all_fps[ri * w..(ri + 1) * w]);
+                }
+
+                for &(tau, p, q, use_rat, strict) in configs {
+                    let filter = UnionExclusionFilter::build(
+                        &ref_buf,
+                        refs.len(),
+                        n_bits,
+                        radius,
+                        tau,
+                        p,
+                        q,
+                        use_rat,
+                        strict,
+                    );
+
+                    for (ci, cand_mol) in mols.iter().enumerate() {
+                        let cand_fp = &all_fps[ci * w..(ci + 1) * w];
+                        let true_match = refs.iter().any(|&ri| {
+                            exact_tanimoto_matches(
+                                cand_fp,
+                                &all_fps[ri * w..(ri + 1) * w],
+                                n_bits,
+                                tau,
+                                p,
+                                q,
+                                use_rat,
+                                strict,
+                            )
+                        });
+
+                        let mut out_algo = vec![0xdead_beef_u64; w];
+                        let mut out_opt = vec![0xdead_beef_u64; w];
+                        let res_algo = morgan_fp_or_early_reject(
+                            cand_mol,
+                            &filter,
+                            &mut out_algo,
+                            &mut morgan_scratch,
+                            BACKEND_ALGO,
+                        );
+                        let res_opt = morgan_fp_or_early_reject(
+                            cand_mol,
+                            &filter,
+                            &mut out_opt,
+                            &mut morgan_scratch,
+                            BACKEND_OPT,
+                        );
+
+                        // ALGO and OPT must make identical progressive decisions!
+                        assert_eq!(
+                            res_algo, res_opt,
+                            "ALGO vs OPT mismatch: ci={ci}, r={radius}, nb={n_bits}, tau={tau}, strict={strict}"
+                        );
+
+                        match res_opt {
+                            MorganFilterOutcome::PrunedAtomCount => {
+                                saw_atom_prune = true;
+                                assert!(
+                                    !true_match,
+                                    "FALSE NEGATIVE (PrunedAtomCount)! ci={ci}, r={radius}, tau={tau}, strict={strict}"
+                                );
+                            }
+                            MorganFilterOutcome::PrunedR0 => {
+                                saw_r0_prune = true;
+                                assert!(
+                                    !true_match,
+                                    "FALSE NEGATIVE (PrunedR0)! ci={ci}, r={radius}, tau={tau}, strict={strict}"
+                                );
+                            }
+                            MorganFilterOutcome::PrunedR1 => {
+                                saw_r1_prune = true;
+                                assert!(
+                                    !true_match,
+                                    "FALSE NEGATIVE (PrunedR1)! ci={ci}, r={radius}, tau={tau}, strict={strict}"
+                                );
+                            }
+                            MorganFilterOutcome::Complete(pop) => {
+                                assert_eq!(out_opt, cand_fp, "Complete FP differs from full Morgan!");
+                                assert_eq!(out_algo, cand_fp);
+                                assert_eq!(pop, popcount_packed(cand_fp, n_bits));
+                                // Also verify `can_prune_fp` has zero false negatives!
+                                if filter.can_prune_fp(cand_fp, pop) {
+                                    assert!(
+                                        !true_match,
+                                        "FALSE NEGATIVE (can_prune_fp)! ci={ci}, r={radius}, tau={tau}, strict={strict}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if n_bits == 2048 && radius == 2 {
+                assert!(saw_atom_prune, "expected at least one PrunedAtomCount");
+                assert!(saw_r0_prune, "expected at least one PrunedR0");
+                assert!(saw_r1_prune, "expected at least one PrunedR1");
+            }
+        }
+    }
+
+    #[test]
+    fn test_progressive_exact_1ulp_boundaries() {
+        // Test exact ±1 ULP around every true pairwise Tanimoto value `T(A, B)`!
+        let mut smi_scratch = SmilesScratch::new();
+        let mut morgan_scratch = MorganScratch::new();
+        let mut mol_a = ParsedMol::new();
+        let mut mol_b = ParsedMol::new();
+        assert_eq!(
+            parse_smiles_into(b"CC(=O)Oc1ccccc1C(=O)O", &mut mol_a, &mut smi_scratch),
+            ParseStatus::Ok
+        );
+        assert_eq!(
+            parse_smiles_into(b"CC(=O)Nc1ccc(O)cc1", &mut mol_b, &mut smi_scratch),
+            ParseStatus::Ok
+        );
+
+        let w = words_for_bits(2048);
+        let mut fp_a = vec![0u64; w];
+        let mut fp_b = vec![0u64; w];
+        morgan_fp_into(&mol_a, 2, 2048, &mut fp_a, &mut morgan_scratch, BACKEND_OPT);
+        morgan_fp_into(&mol_b, 2, 2048, &mut fp_b, &mut morgan_scratch, BACKEND_OPT);
+
+        let mut c = 0u32;
+        let mut pa = 0u32;
+        let mut pb = 0u32;
+        for wi in 0..w {
+            c += (fp_a[wi] & fp_b[wi]).count_ones();
+            pa += fp_a[wi].count_ones();
+            pb += fp_b[wi].count_ones();
+        }
+        let u = pa + pb - c;
+        let exact_sim = (c as f64) / (u as f64);
+        assert!(exact_sim > 0.0 && exact_sim < 1.0);
+
+        let tau_down = f64::from_bits(exact_sim.to_bits() - 1);
+        let tau_up = f64::from_bits(exact_sim.to_bits() + 1);
+
+        let mut out = vec![0u64; w];
+        for &(tau, strict, must_survive) in &[
+            (tau_down, false, true),
+            (exact_sim, false, true), // EXACT boundary (non-strict): MUST NOT PRUNE!
+            (tau_up, false, false),
+            (tau_down, true, true),   // EXACT -1 ULP (strict): `exact_sim > tau_down` MUST NOT PRUNE!
+            (exact_sim, true, false), // exact boundary (strict): pruning is allowed
+            (tau_up, true, false),
+        ] {
+            let filter = UnionExclusionFilter::build(&fp_b, 1, 2048, 2, tau, 0, 1, false, strict);
+            let res = morgan_fp_or_early_reject(&mol_a, &filter, &mut out, &mut morgan_scratch, BACKEND_OPT);
+            if must_survive {
+                match res {
+                    MorganFilterOutcome::Complete(pop) => {
+                        assert_eq!(out, fp_a);
+                        assert_eq!(pop, pa);
+                        assert!(!filter.can_prune_fp(&out, pop));
+                    }
+                    other => panic!(
+                        "1-ULP FALSE NEGATIVE! tau={tau:?} strict={strict} exact_sim={exact_sim:?} got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_progressive_macrocycles_and_large_n_paths() {
+        // Exercises N=70/E=60 (heap u64), E=65 (u128), and E=130 (wide Vec<u64>) progressive paths!
+        let mut scratch = MorganScratch::new();
+        let w = words_for_bits(2048);
+
+        let make_macro = |n_ring: usize, extra_ions: usize| -> ParsedMol {
+            let mut atoms = vec![mk_atom(6, 4, 2, 0, 0, false); n_ring - 1];
+            atoms.push(mk_atom(8, 2, 0, 0, 0, false));
+            for _ in 0..extra_ions {
+                atoms.push(mk_atom(11, 0, 0, 1, 0, false));
+            }
+            let mut bonds = Vec::with_capacity(n_ring);
+            for i in 0..n_ring {
+                bonds.push(mk_bond(i as u16, ((i + 1) % n_ring) as u16, 1));
+            }
+            ParsedMol { atoms, bonds }
+        };
+
+        let m_heap64 = make_macro(60, 10); // N=70, E=60
+        let m_u128 = make_macro(65, 0);    // N=65, E=65
+        let m_wide = make_macro(130, 0);   // N=130, E=130
+
+        // Unrelated reference (aspirin) vs self-match reference
+        let mut ref_fp = vec![0u64; w];
+        let mut self_fp = vec![0u64; w];
+        let mut smi_scratch = SmilesScratch::new();
+        let mut aspirin = ParsedMol::new();
+        parse_smiles_into(b"CC(=O)Oc1ccccc1C(=O)O", &mut aspirin, &mut smi_scratch);
+        morgan_fp_into(&aspirin, 2, 2048, &mut ref_fp, &mut scratch, BACKEND_OPT);
+        morgan_fp_into(&m_u128, 2, 2048, &mut self_fp, &mut scratch, BACKEND_OPT);
+
+        let f_unrelated = UnionExclusionFilter::build(&ref_fp, 1, 2048, 2, 0.80, 0, 1, false, false);
+        let f_self = UnionExclusionFilter::build(&self_fp, 1, 2048, 2, 0.99, 0, 1, false, false);
+
+        for mol in [&m_heap64, &m_u128, &m_wide] {
+            let mut out_a = vec![0u64; w];
+            let mut out_o = vec![0u64; w];
+            let ra = morgan_fp_or_early_reject(mol, &f_unrelated, &mut out_a, &mut scratch, BACKEND_ALGO);
+            let ro = morgan_fp_or_early_reject(mol, &f_unrelated, &mut out_o, &mut scratch, BACKEND_OPT);
+            assert_eq!(ra, ro);
+
+            // Against self (u128 and wide have exact same FP bits, heap64 has 1 extra Na+ bit -> T=9/10=0.90)
+            let sa = morgan_fp_or_early_reject(mol, &f_self, &mut out_a, &mut scratch, BACKEND_ALGO);
+            let so = morgan_fp_or_early_reject(mol, &f_self, &mut out_o, &mut scratch, BACKEND_OPT);
+            assert_eq!(sa, so);
+        }
+        // Self-match on m_u128 and m_wide MUST return Complete with exact FP!
+        let mut out = vec![0u64; w];
+        assert!(matches!(
+            morgan_fp_or_early_reject(&m_u128, &f_self, &mut out, &mut scratch, BACKEND_OPT),
+            MorganFilterOutcome::Complete(_)
+        ));
+        assert_eq!(out, self_fp);
+        assert!(matches!(
+            morgan_fp_or_early_reject(&m_wide, &f_self, &mut out, &mut scratch, BACKEND_OPT),
+            MorganFilterOutcome::Complete(_)
+        ));
+        assert_eq!(out, self_fp);
     }
 }

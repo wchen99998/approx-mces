@@ -200,6 +200,13 @@ def _bind_tanimoto_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.tanimoto_sphere_exclude_c.restype = ctypes.c_uint32
 
+    lib.tanimoto_index_filter_library_c.argtypes = [
+        ctypes.c_void_p, _U64_P, ctypes.c_uint32, ctypes.c_double,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32,
+        _U64_P, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
+    ]
+    lib.tanimoto_index_filter_library_c.restype = ctypes.c_uint32
+
     lib.tanimoto_result_free_c.argtypes = [_CTanimotoSearchResult]
     lib.tanimoto_result_free_c.restype = None
 
@@ -1210,6 +1217,78 @@ class TanimotoIndex:
             threads=threads,
         )
         keep_mask = np.logical_not(matched)
+        if return_mask:
+            return keep_mask
+        return np.flatnonzero(keep_mask).astype(np.uint32)
+
+    def filter_library(
+        self,
+        exclude: Any,
+        threshold: float = 0.7,
+        *,
+        strict: bool = False,
+        num: Optional[int] = None,
+        den: Optional[int] = None,
+        return_mask: bool = False,
+        return_bitset: bool = False,
+        backend: str | int = "auto",
+        threads: int = 0,
+    ) -> np.ndarray:
+        """Inverted `|L| >> |E|` library exclusion on this pre-indexed library (`shared_excluded_skip_exact`).
+
+        Queries this indexed library `L` (`len(self)` molecules) with a small exclusion set `exclude`,
+        maintaining a shared 1-bit/mol `excluded` bitset to skip already-excluded candidates in `O(1)`.
+
+        Returns:
+        - `keep_indices` (`np.ndarray[uint32]`) by default,
+        - `keep_mask` (`np.ndarray[bool]`, `True` = kept) when `return_mask=True`, or
+        - `excluded_bitset` (`np.ndarray[uint64]`, length `(len(self) + 63) // 64`, bit `i` = `1` iff
+          excluded) when `return_bitset=True`.
+        """
+        if return_mask and return_bitset:
+            raise ValueError("Specify at most one of return_mask=True or return_bitset=True")
+        ptr = self._require_open()
+        use_rat = 1 if (num is not None or den is not None) else 0
+        if use_rat:
+            p_val, q_val = _validate_rational(num, den)
+            tau_val = 0.0
+        else:
+            p_val, q_val = 0, 1
+            tau_val = float(threshold)
+        bcode = _parse_backend(backend)
+        if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or int(threads) < 0:
+            raise ValueError(f"threads must be a non-negative integer, got {threads!r}")
+        thr = int(threads)
+
+        excl_arr = self._prep_queries(exclude, backend=backend, threads=thr)
+        n_lib = self._n
+        n_words = (n_lib + 63) // 64
+        if n_lib == 0:
+            if return_bitset:
+                return np.empty(0, dtype=np.uint64)
+            return np.empty(0, dtype=np.bool_ if return_mask else np.uint32)
+
+        out_bits = np.empty(n_words, dtype=np.uint64)
+        self._lib.tanimoto_index_filter_library_c(
+            ptr,
+            _ptr_u64(excl_arr),
+            int(excl_arr.shape[0]),
+            tau_val,
+            p_val,
+            q_val,
+            use_rat,
+            1 if strict else 0,
+            _ptr_u64(out_bits),
+            n_words,
+            bcode,
+            thr,
+        )
+        if return_bitset:
+            return out_bits
+        excl_mask = np.unpackbits(out_bits.view(np.uint8), bitorder="little")[:n_lib].astype(
+            np.bool_, copy=False
+        )
+        keep_mask = np.logical_not(excl_mask)
         if return_mask:
             return keep_mask
         return np.flatnonzero(keep_mask).astype(np.uint32)
