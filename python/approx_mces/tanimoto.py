@@ -11,7 +11,7 @@ import ctypes
 from typing import Any, Optional, Sequence
 
 import numpy as np
-from rdkit import DataStructs
+from rdkit import Chem, DataStructs
 
 BACKEND_AUTO = 0
 BACKEND_NAIVE = 1
@@ -291,7 +291,21 @@ def _pack_rdkit_sequence(fps: Sequence[Any], n_bits: Optional[int]) -> tuple[np.
     return out_u64, nb
 
 
-def _pack_1d_with_nbits(fp: Any, n_bits: Optional[int]) -> tuple[np.ndarray, int]:
+def _is_mol_or_smiles(obj: Any) -> bool:
+    return (
+        isinstance(obj, (str, Chem.Mol))
+        or (hasattr(obj, "smiles") and hasattr(obj, "labels") and hasattr(obj, "w2"))
+    )
+
+
+def _pack_1d_with_nbits(
+    fp: Any,
+    n_bits: Optional[int],
+    *,
+    radius: int = 2,
+    backend: str | int = "auto",
+    threads: int = 1,
+) -> tuple[np.ndarray, int]:
     # Ultra-fast path for pre-packed contiguous uint64 array:
     if isinstance(fp, np.ndarray):
         if fp.dtype == np.uint64 and fp.ndim == 1:
@@ -331,11 +345,24 @@ def _pack_1d_with_nbits(fp: Any, n_bits: Optional[int]) -> tuple[np.ndarray, int
                 raise ValueError(f"RDKit fingerprint has {detected} bits, expected n_bits={nb}")
             return arr, nb
         return arr, detected
+    if _is_mol_or_smiles(fp):
+        from .morgan import morgan_fingerprints
+
+        nb = 2048 if n_bits is None else _validate_n_bits(n_bits)
+        arr = morgan_fingerprints(fp, radius=radius, n_bits=nb, backend=backend, threads=threads)
+        return arr, nb
     arr = np.asarray(fp)
     return _pack_1d_with_nbits(arr, n_bits)
 
 
-def _pack_2d_with_nbits(fps: Any, n_bits: Optional[int]) -> tuple[np.ndarray, int]:
+def _pack_2d_with_nbits(
+    fps: Any,
+    n_bits: Optional[int],
+    *,
+    radius: int = 2,
+    backend: str | int = "auto",
+    threads: int = 1,
+) -> tuple[np.ndarray, int]:
     # Ultra-fast path for pre-packed contiguous 2D uint64 array:
     if isinstance(fps, np.ndarray):
         if fps.dtype == np.uint64 and fps.ndim == 2:
@@ -378,6 +405,12 @@ def _pack_2d_with_nbits(fps: Any, n_bits: Optional[int]) -> tuple[np.ndarray, in
             return np.empty((0, w), dtype=np.uint64), nb
         if _is_rdkit_bv(fps[0]):
             return _pack_rdkit_sequence(fps, n_bits)
+        if _is_mol_or_smiles(fps[0]):
+            from .morgan import morgan_fingerprints
+
+            nb = 2048 if n_bits is None else _validate_n_bits(n_bits)
+            arr = morgan_fingerprints(fps, radius=radius, n_bits=nb, backend=backend, threads=threads)
+            return arr, nb
         return _pack_2d_with_nbits(np.asarray(fps), n_bits)
     if _is_rdkit_bv(fps):
         arr, detected = _pack_single_rdkit_bv(fps)
@@ -387,25 +420,40 @@ def _pack_2d_with_nbits(fps: Any, n_bits: Optional[int]) -> tuple[np.ndarray, in
                 raise ValueError(f"RDKit fingerprint has {detected} bits, expected n_bits={nb}")
             return arr.reshape(1, -1), nb
         return arr.reshape(1, -1), detected
-    return _pack_2d_with_nbits(list(fps), n_bits)
+    if _is_mol_or_smiles(fps):
+        from .morgan import morgan_fingerprints
+
+        nb = 2048 if n_bits is None else _validate_n_bits(n_bits)
+        arr = morgan_fingerprints(fps, radius=radius, n_bits=nb, backend=backend, threads=threads)
+        return arr.reshape(1, -1), nb
+    return _pack_2d_with_nbits(list(fps), n_bits, radius=radius, backend=backend, threads=threads)
 
 
-def pack_fingerprints(fps: Any, n_bits: Optional[int] = None) -> np.ndarray:
+def pack_fingerprints(
+    fps: Any,
+    n_bits: Optional[int] = None,
+    *,
+    radius: int = 2,
+    backend: str | int = "auto",
+    threads: int = 0,
+) -> np.ndarray:
     """Pack fingerprints into canonical little-endian contiguous `np.uint64` array.
 
     Accepts:
-    - A single RDKit `ExplicitBitVect` / `SparseBitVect` -> returns 1D `(W,)` `uint64`.
-    - A sequence of RDKit bit vectors -> returns 2D `(N, W)` `uint64`.
+    - A single RDKit `ExplicitBitVect` / `SparseBitVect`, SMILES `str`, `FastMol`, or `Chem.Mol`
+      -> returns 1D `(W,)` `uint64`.
+    - A sequence of RDKit bit vectors, SMILES `str`, `FastMol`, or `Chem.Mol`
+      -> returns 2D `(N, W)` `uint64`.
     - A 1D/2D NumPy `uint8`/`bool` bit array -> packs little-endian to `(W,)` or `(N, W)` `uint64`.
     - An already-packed `uint64` array -> returns C-contiguous `uint64` view (zero-copy).
     """
-    if _is_rdkit_bv(fps):
-        arr, _ = _pack_1d_with_nbits(fps, n_bits)
+    if _is_rdkit_bv(fps) or _is_mol_or_smiles(fps):
+        arr, _ = _pack_1d_with_nbits(fps, n_bits, radius=radius, backend=backend, threads=threads)
         return arr
     if isinstance(fps, np.ndarray) and fps.ndim == 1:
-        arr, _ = _pack_1d_with_nbits(fps, n_bits)
+        arr, _ = _pack_1d_with_nbits(fps, n_bits, radius=radius, backend=backend, threads=threads)
         return arr
-    arr, _ = _pack_2d_with_nbits(fps, n_bits)
+    arr, _ = _pack_2d_with_nbits(fps, n_bits, radius=radius, backend=backend, threads=threads)
     return arr
 
 
@@ -453,6 +501,7 @@ def tanimoto_similarity(
     fp2: Any,
     *,
     n_bits: Optional[int] = None,
+    radius: int = 2,
     backend: str | int = "auto",
 ) -> float:
     """Exact pairwise RDKit-compatible Tanimoto similarity (`T(0, 0) = 0.0`)."""
@@ -487,8 +536,8 @@ def tanimoto_similarity(
                 _parse_backend(backend),
             )
         )
-    a, nb1 = _pack_1d_with_nbits(fp1, n_bits)
-    b, nb2 = _pack_1d_with_nbits(fp2, n_bits)
+    a, nb1 = _pack_1d_with_nbits(fp1, n_bits, radius=radius, backend=backend)
+    b, nb2 = _pack_1d_with_nbits(fp2, n_bits, radius=radius, backend=backend)
     nb = nb1 if n_bits is None else _validate_n_bits(n_bits)
     if nb1 != nb2 and n_bits is None:
         raise ValueError(f"Fingerprint lengths differ: {nb1} vs {nb2}")
@@ -518,13 +567,14 @@ def tanimoto_pairwise_batch(
     fps2: Any,
     *,
     n_bits: Optional[int] = None,
+    radius: int = 2,
     backend: str | int = "auto",
     threads: int = 1,
     out: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Exact elementwise pairwise Tanimoto for aligned batches `(N, W)` vs `(N, W)`."""
-    a, nb1 = _pack_2d_with_nbits(fps1, n_bits)
-    b, nb2 = _pack_2d_with_nbits(fps2, n_bits)
+    """Exact elementwise pairwise Tanimoto for aligned batches `(N, W)` vs `(N, W)` (or SMILES)."""
+    a, nb1 = _pack_2d_with_nbits(fps1, n_bits, radius=radius, backend=backend, threads=threads)
+    b, nb2 = _pack_2d_with_nbits(fps2, n_bits, radius=radius, backend=backend, threads=threads)
     if a.shape[0] != b.shape[0]:
         raise ValueError(f"Batch sizes differ: {a.shape[0]} vs {b.shape[0]}")
     nb = nb1 if n_bits is None else int(n_bits)
@@ -550,13 +600,14 @@ def bulk_tanimoto(
     targets: Any,
     *,
     n_bits: Optional[int] = None,
+    radius: int = 2,
     backend: str | int = "auto",
     threads: int = 1,
     out: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Exact 1-to-N bulk Tanimoto similarity against an unindexed target batch."""
-    q, nbq = _pack_1d_with_nbits(query, n_bits)
-    t, nbt = _pack_2d_with_nbits(targets, n_bits)
+    """Exact 1-to-N bulk Tanimoto similarity against an unindexed target batch (or SMILES)."""
+    q, nbq = _pack_1d_with_nbits(query, n_bits, radius=radius, backend=backend, threads=1)
+    t, nbt = _pack_2d_with_nbits(targets, n_bits, radius=radius, backend=backend, threads=threads)
     nb = nbt if n_bits is None else int(n_bits)
     if nbq != nb and n_bits is None and t.shape[0] > 0:
         raise ValueError(f"Query bit length ({nbq}) != target bit length ({nbt})")
@@ -580,6 +631,7 @@ def all_pairs_tanimoto(
     other: Any = None,
     *,
     n_bits: Optional[int] = None,
+    radius: int = 2,
     upper_triangle: bool = False,
     backend: str | int = "auto",
     threads: int = 1,
@@ -587,13 +639,14 @@ def all_pairs_tanimoto(
 ) -> np.ndarray:
     """Exact N-to-N (or N-to-M if `other` is given) Tanimoto similarity matrix.
 
+    Accepts packed `uint64` arrays, NumPy bit arrays, RDKit bit vectors, or SMILES strings.
     When `other is None` and `upper_triangle=True`, returns a condensed 1D `float64`
     vector of length `N*(N-1)//2` containing row-major pairs `(i, j)` for `0 <= i < j < N`.
     """
-    a, nba = _pack_2d_with_nbits(fps, n_bits)
+    a, nba = _pack_2d_with_nbits(fps, n_bits, radius=radius, backend=backend, threads=threads)
     na = int(a.shape[0])
     if other is not None:
-        b, nbb = _pack_2d_with_nbits(other, n_bits)
+        b, nbb = _pack_2d_with_nbits(other, n_bits, radius=radius, backend=backend, threads=threads)
         nb_len = int(b.shape[0])
         nb = nba if n_bits is None else int(n_bits)
         if nba != nbb and n_bits is None and na > 0 and nb_len > 0:
@@ -649,6 +702,7 @@ class TanimotoIndex:
         "_n",
         "_n_bits",
         "_w",
+        "_morgan_radius",
         "_buf_idx",
         "_buf_scores",
         "_buf_idx_ptr",
@@ -660,12 +714,21 @@ class TanimotoIndex:
         "_fn_batch_has_match",
     )
 
-    def __init__(self, fps: Any, n_bits: Optional[int] = None):
-        packed, nb = _pack_2d_with_nbits(fps, n_bits)
+    def __init__(
+        self,
+        fps: Any,
+        n_bits: Optional[int] = None,
+        *,
+        radius: int = 2,
+        backend: str | int = "auto",
+        threads: int = 0,
+    ):
+        packed, nb = _pack_2d_with_nbits(fps, n_bits, radius=radius, backend=backend, threads=threads)
         self._lib = _tlib()
         self._n = int(packed.shape[0])
         self._n_bits = int(nb)
         self._w = (self._n_bits + 63) // 64
+        self._morgan_radius = int(radius)
         ptr = self._lib.tanimoto_index_build_c(_ptr_u64(packed), self._n, self._n_bits, 0)
         if not ptr:
             raise MemoryError("Failed to allocate native TanimotoIndex")
@@ -685,6 +748,24 @@ class TanimotoIndex:
     def from_rdkit(cls, fps: Sequence[Any]) -> TanimotoIndex:
         """Build a `TanimotoIndex` directly from a sequence of RDKit bit vectors."""
         return cls(fps)
+
+    @classmethod
+    def from_smiles(
+        cls,
+        smiles: Sequence[str],
+        *,
+        radius: int = 2,
+        n_bits: int = 2048,
+        backend: str | int = "auto",
+        threads: int = 0,
+    ) -> TanimotoIndex:
+        """Build a `TanimotoIndex` directly from SMILES using the native Rust Morgan engine."""
+        from .morgan import morgan_fingerprints
+
+        packed = morgan_fingerprints(
+            smiles, radius=radius, n_bits=n_bits, backend=backend, threads=threads
+        )
+        return cls(packed, n_bits=n_bits, radius=radius)
 
     def close(self) -> None:
         ptr = getattr(self, "_ptr", None)
@@ -718,7 +799,7 @@ class TanimotoIndex:
             raise RuntimeError("TanimotoIndex has been closed")
         return ptr
 
-    def _prep_query(self, query: Any) -> np.ndarray:
+    def _prep_query(self, query: Any, *, backend: str | int = "auto") -> np.ndarray:
         if (
             isinstance(query, np.ndarray)
             and query.dtype == np.uint64
@@ -728,12 +809,20 @@ class TanimotoIndex:
             if query.shape[0] != self._w:
                 raise ValueError(f"Expected query with {self._w} u64 words, got {query.shape[0]}")
             return query
-        arr, _ = _pack_1d_with_nbits(query, self._n_bits)
+        arr, _ = _pack_1d_with_nbits(
+            query, self._n_bits, radius=self._morgan_radius, backend=backend, threads=1
+        )
         if arr.shape[0] != self._w:
             raise ValueError(f"Expected query with {self._w} u64 words, got {arr.shape[0]}")
         return arr
 
-    def _prep_queries(self, queries: Any) -> np.ndarray:
+    def _prep_queries(
+        self,
+        queries: Any,
+        *,
+        backend: str | int = "auto",
+        threads: int = 1,
+    ) -> np.ndarray:
         if (
             isinstance(queries, np.ndarray)
             and queries.dtype == np.uint64
@@ -745,7 +834,9 @@ class TanimotoIndex:
                     f"Expected queries with {self._w} u64 words, got {queries.shape[1]}"
                 )
             return queries
-        arr, _ = _pack_2d_with_nbits(queries, self._n_bits)
+        arr, _ = _pack_2d_with_nbits(
+            queries, self._n_bits, radius=self._morgan_radius, backend=backend, threads=threads
+        )
         if arr.shape[0] > 0 and arr.shape[1] != self._w:
             raise ValueError(f"Expected queries with {self._w} u64 words, got {arr.shape[1]}")
         return arr
@@ -760,7 +851,7 @@ class TanimotoIndex:
     ) -> np.ndarray:
         """Exact 1-to-N Tanimoto similarities against all indexed fingerprints."""
         ptr = self._require_open()
-        q = self._prep_query(query)
+        q = self._prep_query(query, backend=backend)
         out_arr = _prepare_out_f64(out, (self._n,))
         if self._n > 0:
             self._fn_bulk(
@@ -811,7 +902,7 @@ class TanimotoIndex:
         for all targets satisfying `T(query, target) >= threshold` (or `>= num / den`).
         """
         ptr = self._require_open()
-        q = self._prep_query(query)
+        q = self._prep_query(query, backend=backend)
         use_rat = 1 if (num is not None or den is not None) else 0
         if use_rat:
             p_val, q_val = _validate_rational(num, den)
@@ -886,7 +977,7 @@ class TanimotoIndex:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Exact Q-to-N batch threshold search returning CSR `(indptr, indices, scores)`."""
         ptr = self._require_open()
-        qs = self._prep_queries(queries)
+        qs = self._prep_queries(queries, backend=backend, threads=threads)
         nq = int(qs.shape[0])
         use_rat = 1 if (num is not None or den is not None) else 0
         if use_rat:
@@ -952,7 +1043,7 @@ class TanimotoIndex:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Exact Top-K search returning `(indices: uint32, scores: float64)` sorted descending."""
         ptr = self._require_open()
-        q = self._prep_query(query)
+        q = self._prep_query(query, backend=backend)
         k_eff = min(max(0, int(k)), self._n)
         if k_eff == 0:
             return np.empty(0, dtype=np.uint32), np.empty(0, dtype=np.float64)
@@ -988,7 +1079,7 @@ class TanimotoIndex:
         (or `(indices, scores, counts)` if `return_counts=True`).
         """
         ptr = self._require_open()
-        qs = self._prep_queries(queries)
+        qs = self._prep_queries(queries, backend=backend, threads=threads)
         nq = int(qs.shape[0])
         k_eff = min(max(0, int(k)), self._n)
         out_idx = np.full((nq, k_eff), 0xFFFFFFFF, dtype=np.uint32)
@@ -1027,7 +1118,7 @@ class TanimotoIndex:
         Short-circuits immediately on the first verified witness.
         """
         ptr = self._require_open()
-        q = self._prep_query(query)
+        q = self._prep_query(query, backend=backend)
         use_rat = 1 if (num is not None or den is not None) else 0
         if use_rat:
             p_val, q_val = _validate_rational(num, den)
@@ -1064,7 +1155,7 @@ class TanimotoIndex:
         where `True` indicates the query has at least one matching neighbor in this index.
         """
         ptr = self._require_open()
-        qs = self._prep_queries(queries)
+        qs = self._prep_queries(queries, backend=backend, threads=threads)
         nq = int(qs.shape[0])
         use_rat = 1 if (num is not None or den is not None) else 0
         if use_rat:
@@ -1133,6 +1224,7 @@ def exclude_similar(
     num: Optional[int] = None,
     den: Optional[int] = None,
     n_bits: Optional[int] = None,
+    radius: int = 2,
     return_mask: bool = False,
     backend: str | int = "auto",
     threads: int = 1,
@@ -1140,8 +1232,8 @@ def exclude_similar(
     """Cross-set threshold exclusion: keep candidates `c` iff NO reference `r` satisfies
     `T(c, r) >= threshold` (or `>` when `strict=True`).
 
-    `reference` may be an existing `TanimotoIndex` or any fingerprint batch accepted by
-    `pack_fingerprints` (RDKit bit vectors, NumPy bit arrays, or packed `uint64` arrays).
+    `reference` may be an existing `TanimotoIndex` or any fingerprint/SMILES batch accepted by
+    `pack_fingerprints` / `morgan_fingerprints`.
     """
     if isinstance(reference, TanimotoIndex):
         if n_bits is not None:
@@ -1166,8 +1258,8 @@ def exclude_similar(
         _validate_rational(num, den)
     _parse_backend(backend)
 
-    cand_arr, nb_c = _pack_2d_with_nbits(candidates, n_bits)
-    ref_arr, nb_r = _pack_2d_with_nbits(reference, n_bits)
+    cand_arr, nb_c = _pack_2d_with_nbits(candidates, n_bits, radius=radius, backend=backend, threads=threads)
+    ref_arr, nb_r = _pack_2d_with_nbits(reference, n_bits, radius=radius, backend=backend, threads=threads)
     nc = int(cand_arr.shape[0])
     nr = int(ref_arr.shape[0])
     if n_bits is None and nc > 0 and nr > 0 and nb_c != nb_r:
@@ -1180,7 +1272,7 @@ def exclude_similar(
         return np.arange(nc, dtype=np.uint32)
 
     nb = nb_r if n_bits is None else _validate_n_bits(n_bits)
-    with TanimotoIndex(ref_arr, n_bits=nb) as idx:
+    with TanimotoIndex(ref_arr, n_bits=nb, radius=radius) as idx:
         return idx.exclude_similar(
             cand_arr,
             threshold,
@@ -1201,12 +1293,14 @@ def sphere_exclude(
     num: Optional[int] = None,
     den: Optional[int] = None,
     n_bits: Optional[int] = None,
+    radius: int = 2,
     return_mask: bool = False,
     backend: str | int = "auto",
     threads: int = 1,
 ) -> np.ndarray:
     """Exact greedy sequential sphere exclusion (RDKit `LeaderPicker` self-exclusion).
 
+    Accepts packed `uint64` arrays, NumPy bit arrays, RDKit bit vectors, or SMILES strings.
     Processes `fps` in input order, keeping index `i` iff no previously kept index `j < i`
     satisfies `T(fps[i], fps[j]) >= threshold` (or `>` when `strict=True`).
 
@@ -1223,7 +1317,7 @@ def sphere_exclude(
         p_val, q_val = 0, 1
         tau_val = float(threshold)
     bcode = _parse_backend(backend)
-    packed, nb = _pack_2d_with_nbits(fps, n_bits)
+    packed, nb = _pack_2d_with_nbits(fps, n_bits, radius=radius, backend=backend, threads=threads)
     n = int(packed.shape[0])
     if n == 0:
         return np.empty(0, dtype=np.bool_ if return_mask else np.uint32)

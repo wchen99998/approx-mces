@@ -181,3 +181,46 @@ import ApproxMces
 #print axioms ApproxMces.greedySphere_nodup
 #print axioms ApproxMces.greedySphere_pruned_oracle_equiv
 #print axioms ApproxMces.greedySphere_bitPerm_invariant
+
+-- Module 13: MorganRing (O(V+E) Non-Bridge Cycle Characterization & Tarjan Cut Criterion)
+#print axioms ApproxMces.edge_in_cycle_iff_not_bridge
+#print axioms ApproxMces.atom_in_cycle_iff_nonbridge
+#print axioms ApproxMces.leaf_edge_is_bridge
+#print axioms ApproxMces.leaf_not_in_cycle
+#print axioms ApproxMces.leaf_incident_edge_not_in_cycle
+#print axioms ApproxMces.backedge_endpoints_in_cycle
+#print axioms ApproxMces.bridge_iff_unique_cut_edge
+#print axioms ApproxMces.isNonBridge_iso_invariant
+#print axioms ApproxMces.isInRing_iso_invariant
+
+-- Module 14: MorganFingerprint (Exact RDKit 2026.09.3 Hashing, BitVec Bond-Masks, Saturation, Iso & Perm/Fold128 Fusion)
+#print axioms ApproxMces.sortedHash_perm_invariant
+#print axioms ApproxMces.any_sort_hash_eq
+#print axioms ApproxMces.bondMask_union_exact
+#print axioms ApproxMces.bondMaskW_exact
+#print axioms ApproxMces.bondMaskW_eq_iff_bondBall_eq
+#print axioms ApproxMces.bondMask_u64_exact
+#print axioms ApproxMces.bondMask_u128_exact
+#print axioms ApproxMces.bondBall_iff_edgeDist
+#print axioms ApproxMces.bondBall_monotone
+#print axioms ApproxMces.bondMask_monotone_and
+#print axioms ApproxMces.bondBall_succ_determined_by_prev
+#print axioms ApproxMces.isolated_atom_exact
+#print axioms ApproxMces.bondMask_collision_propagates
+#print axioms ApproxMces.deadAtom_stationary_exact
+#print axioms ApproxMces.bondMask_r1_eq_implies_saturated
+#print axioms ApproxMces.rdkit_dead_at_r1_never_novel
+#print axioms ApproxMces.morgan_empty_mol_zero
+#print axioms ApproxMces.rdkitInitInv_iso_invariant
+#print axioms ApproxMces.bondBall_iso_invariant
+#print axioms ApproxMces.morganInv_iso_invariant
+#print axioms ApproxMces.morgan_iso_invariant
+#print axioms ApproxMces.tanimoto_morgan_iso_invariant
+#print axioms ApproxMces.div64_eq_shr6
+#print axioms ApproxMces.mod64_eq_and63
+#print axioms ApproxMces.morgan_fold_pow2_mask_exact
+#print axioms ApproxMces.morgan_direct_pack_exact
+#print axioms ApproxMces.morgan_graph_direct_pack_exact
+#print axioms ApproxMces.morgan_perm_fusion_exact
+#print axioms ApproxMces.morgan_perm_fusion_tanimoto_exact
+#print axioms ApproxMces.rdkit_reference_vectors_exact

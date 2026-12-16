@@ -319,6 +319,10 @@ from .tanimoto import (
     tanimoto_pairwise_batch,
     tanimoto_similarity,
 )
+from .morgan import (
+    morgan_fingerprint_from_graph,
+    morgan_fingerprints,
+)
 
 __all__ = [
     "__version__",
@@ -344,4 +348,6 @@ __all__ = [
     "all_pairs_tanimoto",
     "exclude_similar",
     "sphere_exclude",
+    "morgan_fingerprints",
+    "morgan_fingerprint_from_graph",
 ]

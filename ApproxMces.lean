@@ -10,3 +10,5 @@ import ApproxMces.TanimotoMetric
 import ApproxMces.TanimotoPruning
 import ApproxMces.TanimotoBulk
 import ApproxMces.TanimotoExclude
+import ApproxMces.MorganRing
+import ApproxMces.MorganFingerprint

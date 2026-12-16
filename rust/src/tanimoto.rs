@@ -34,8 +34,7 @@
 
 #[path = "tanimoto_simd.rs"]
 mod simd;
-#[path = "tanimoto_pool.rs"]
-mod pool;
+use crate::tanimoto_pool as pool;
 #[path = "tanimoto_exclude.rs"]
 mod exclude;
 
@@ -59,7 +58,7 @@ pub const BACKEND_ALGO: u32 = 2;
 pub const BACKEND_OPT: u32 = 3;
 
 #[inline(always)]
-fn resolve_backend(backend: u32) -> u32 {
+pub(crate) fn resolve_backend(backend: u32) -> u32 {
     if backend == BACKEND_AUTO {
         BACKEND_OPT
     } else {
@@ -70,7 +69,7 @@ fn resolve_backend(backend: u32) -> u32 {
 static CACHED_PARALLELISM: OnceLock<usize> = OnceLock::new();
 
 #[inline(always)]
-fn resolve_threads(threads: u32, eff_backend: u32) -> usize {
+pub(crate) fn resolve_threads(threads: u32, eff_backend: u32) -> usize {
     // Keep pure scalar `naive` and `algo` backends strictly single-threaded so pure
     // algorithmic timings are never conflated with multi-threading.
     if eff_backend != BACKEND_OPT || threads == 1 {
@@ -5957,6 +5956,80 @@ mod tests {
             assert_eq!(tanimoto_sphere_exclude_c(ptr::null(), 4, 0, 0.0, 0, 1, 0, 0, km.as_mut_ptr(), BACKEND_OPT, 4), 1);
             assert_eq!(km, [1, 0, 0, 0]);
             tanimoto_index_free_c(idx);
+        }
+    }
+
+    #[test]
+    fn test_morgan_smiles_permuted_query_fusion_against_index() {
+        // End-to-end verification of `morgan_perm_fusion_tanimoto_exact` across
+        // `smiles.rs` -> `morgan.rs::morgan_smiles_to_permuted_query` -> `tanimoto.rs::TanimotoIndex`.
+        use crate::morgan::{
+            morgan_from_smiles_batch, morgan_smiles_to_permuted_query, MorganScratch,
+        };
+        use crate::smiles::{ParseStatus, ParsedMol, SmilesScratch};
+
+        let db_smiles = [
+            "CCO",
+            "CC(=O)O",
+            "c1ccccc1",
+            "c1ccc(cc1)O",
+            "CC(C)(C)c1ccc(NS(=O)(=O)Cc2ccc(C(=O)Nc3cccnc3)cc2)cc1",
+            "CC(=O)Oc1ccccc1C(=O)O",
+            "CN1C=NC2=C1C(=O)N(C(=O)N2C)C",
+            "c1ccc2c(c1)ccc1ccccc12",
+            "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+            "O=C(O)c1ccccc1O",
+        ];
+        let joined = db_smiles.join("\n");
+        for &(radius, n_bits) in &[(2u32, 2048u32), (2, 1024), (3, 130)] {
+            let w = words_for_bits(n_bits);
+            let mut fps = vec![0u64; db_smiles.len() * w];
+            let mut status = vec![0u8; db_smiles.len()];
+            let n_fb = morgan_from_smiles_batch(
+                joined.as_bytes(),
+                db_smiles.len(),
+                radius,
+                n_bits,
+                &mut fps,
+                &mut status,
+                BACKEND_OPT,
+                1,
+            );
+            assert_eq!(n_fb, 0);
+            assert!(status.iter().all(|&s| s == ParseStatus::Ok as u8));
+
+            let idx = TanimotoIndex::build(&fps, db_smiles.len(), n_bits);
+            let mut scratch = QueryScratch::new();
+            let mut mol_buf = ParsedMol::new();
+            let mut smi_scratch = SmilesScratch::new();
+            let mut morgan_scratch = MorganScratch::new();
+            let mut fused_perm = vec![0u64; w];
+            let mut fused_ranks = Vec::new();
+
+            for (i, smi) in db_smiles.iter().enumerate() {
+                let raw_q = &fps[i * w..(i + 1) * w];
+                let (ref_pop, ref_fold) = idx.prepare_query(raw_q, &mut scratch);
+
+                let (st, meta) = morgan_smiles_to_permuted_query(
+                    smi.as_bytes(),
+                    radius,
+                    n_bits,
+                    &idx.orig_to_asc,
+                    &mut fused_perm,
+                    &mut fused_ranks,
+                    &mut mol_buf,
+                    &mut smi_scratch,
+                    &mut morgan_scratch,
+                    BACKEND_OPT,
+                );
+                assert_eq!(st, ParseStatus::Ok);
+                assert_eq!(meta.popcount, ref_pop, "popcount mismatch for {smi}");
+                assert_eq!(meta.fold_even, ref_fold.even, "fold_even mismatch for {smi}");
+                assert_eq!(meta.fold_odd, ref_fold.odd, "fold_odd mismatch for {smi}");
+                assert_eq!(meta.fold_slack, ref_fold.slack, "fold_slack mismatch for {smi}");
+                assert_eq!(fused_perm, scratch.q_perm, "q_perm mismatch for {smi}");
+                assert_eq!(fused_ranks, scratch.q_ranks, "q_ranks mismatch for {smi}");
+            }
         }
     }
 }

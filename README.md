@@ -1,8 +1,8 @@
 # Approx-MCES
 
-Fast, certified approximate (and anytime-exact) solver for **weighted Maximum Common Edge Subgraph (MCES) distance** and **Bond-Johnson MCES similarity**, compatible with `myopic-mces 1.2.2` (Kretschmer et al.), together with a **provably exact, 0-ULP RDKit-compatible Tanimoto similarity & exclusion engine** delivering **100×–4,350× speedups over RDKit**.
+Fast, certified approximate (and anytime-exact) solver for **weighted Maximum Common Edge Subgraph (MCES) distance** and **Bond-Johnson MCES similarity**, compatible with `myopic-mces 1.2.2` (Kretschmer et al.), together with a **provably exact, 0-ULP RDKit-compatible native SMILES → Morgan/ECFP fingerprint & Tanimoto similarity/exclusion engine** delivering up to **120× faster Morgan fingerprinting**, **388× faster end-to-end SMILES screening**, and **100×–4,350× faster fingerprint Tanimoto search & exclusion over RDKit**.
 
-Both engines run as a zero-dependency native Rust library called from Python, with all algorithmic soundness, monotonicity, pruning, and exactness guarantees formally verified in Lean 4 (**149 theorems**, `0 sorry`, standard axioms only).
+All engines run as a zero-dependency native Rust library called from Python, with all algorithmic soundness, monotonicity, pruning, Morgan isomorphism-invariance, and exactness guarantees formally verified in Lean 4 (**188 theorems**, `0 sorry`, standard axioms only).
 
 ## Method Overview
 
@@ -130,7 +130,7 @@ Key highlights:
 
 ## Fast Exact Tanimoto Similarity Engine
 
-`approx-mces` also provides a high-performance **exact Tanimoto similarity engine** for molecular fingerprints (RDKit `ExplicitBitVect`/`SparseBitVect`, NumPy bit arrays, or zero-copy packed `uint64` buffers), matching RDKit **bit-for-bit (0 ULP, including `T(∅, ∅) = 0.0`)** across pairwise, bulk 1-to-N, all-pairs, threshold screening, Top-K search, cross-set exclusion, and greedy sphere exclusion (`LeaderPicker`).
+`approx-mces` also provides a high-performance **exact Tanimoto similarity & native SMILES → Morgan/ECFP fingerprint engine** accepting raw SMILES strings, `FastMol`, RDKit `Chem.Mol`, RDKit `ExplicitBitVect`/`SparseBitVect`, NumPy bit arrays, or zero-copy packed `uint64` buffers — matching RDKit `2026.09.3` **bit-for-bit (0 ULP, including `T(∅, ∅) = 0.0`)** across Morgan fingerprinting, pairwise, bulk 1-to-N, all-pairs, threshold screening, Top-K search, cross-set exclusion, and greedy sphere exclusion (`LeaderPicker`).
 
 ### Method Overview (Tanimoto)
 
@@ -143,40 +143,62 @@ All algorithmic pruning, exclusion, and bulk accumulation invariants are formall
 5. **Short-circuit threshold exclusion & greedy sphere exclusion**: Cross-set exclusion (`has_match`, `exclude_similar`) aborts on the very first verified witness in Best-First bucket or tile-by-tile CSA order (`shortCircuit_witness_exact`), while greedy sequential sphere exclusion (`sphere_exclude`) maintains exact incremental CSA / sorted-prefix + inline 64-bit OR-fold pruning with guaranteed pairwise separation, sequential coverage, and duplicate-free output (`TanimotoExclude.lean`).
 6. **Semantics-preserving SIMD & parallelism (`backend="opt"`, default)**: Runtime-dispatched AVX-512 (`VPOPCNTDQ`, 512-bit `vpternlogq` CSA, exact `vdivpd`, `i32x16` Top-K filter) with AVX2/scalar fallbacks and a zero-dependency persistent thread pool. Set `backend="algo"` to run the pure scalar 1T Lean-verified algorithm directly.
 
-### Usage (Tanimoto)
+### Usage (SMILES → Morgan Fingerprints & Tanimoto)
+
+Pass raw SMILES strings directly — fingerprints are generated natively in Rust (100% bit-for-bit identical to RDKit `GetMorganGenerator(radius=2, fpSize=2048)` with transparent per-molecule RDKit fallback for exotic constructs) — or pass pre-computed RDKit bit vectors / packed `uint64` NumPy arrays:
 
 ```python
-from rdkit import Chem
-from rdkit.Chem import rdFingerprintGenerator
 from approx_mces import (
     TanimotoIndex,
+    morgan_fingerprints,
     tanimoto_similarity,
     bulk_tanimoto,
+    all_pairs_tanimoto,
     exclude_similar,
     sphere_exclude,
 )
 
-gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
-fps = [gen.GetFingerprint(Chem.MolFromSmiles(s)) for s in ["CCO", "CC=O", "c1ccccc1", "c1ccccc1O"]]
+smiles = ["CCO", "CC=O", "c1ccccc1", "c1ccccc1O"]
 
-# Stateless pairwise and 1-to-N bulk similarity (RDKit bit-for-bit exact)
-sim = tanimoto_similarity(fps[0], fps[1])
-scores = bulk_tanimoto(fps[0], fps)
+# Native Rust SMILES -> packed uint64 Morgan/ECFP fingerprints (RDKit bit-for-bit exact)
+fps = morgan_fingerprints(smiles, radius=2, n_bits=2048)
 
-# Pre-indexed database for repeated bulk, threshold, Top-K, and cross-set exclusion
-index = TanimotoIndex.from_rdkit(fps)
-all_scores = index.bulk_similarity(fps[0])                          # 1-to-N exact float64 array
-hit_ids, hit_scores = index.threshold_search(fps[0], threshold=0.7) # exact T >= 0.7
-top_ids, top_scores = index.topk_search(fps[0], k=10)               # exact Top-K descending
-has_nbr = index.has_match(fps[0], threshold=0.7)                    # first-witness short-circuit
-keep_ids = index.exclude_similar(fps, threshold=0.7)                # candidates with no match >= 0.7
+# Direct SMILES (or packed uint64 / RDKit ExplicitBitVect) pairwise, bulk, and all-pairs
+sim = tanimoto_similarity("CCO", "CC=O")
+scores = bulk_tanimoto("CCO", smiles)
+mat = all_pairs_tanimoto(smiles)
+
+# Pre-indexed database built directly from SMILES (or TanimotoIndex.from_rdkit(rd_fps))
+index = TanimotoIndex.from_smiles(smiles, radius=2, n_bits=2048)
+all_scores = index.bulk_similarity("CCO")                           # 1-to-N exact float64 array
+hit_ids, hit_scores = index.threshold_search("CCO", threshold=0.7)  # exact T >= 0.7
+top_ids, top_scores = index.topk_search("CCO", k=10)                # exact Top-K descending
+has_nbr = index.has_match("CCO", threshold=0.7)                     # first-witness short-circuit
+keep_ids = index.exclude_similar(smiles, threshold=0.7)             # candidates with no match >= 0.7
 
 # Cross-set exclusion and greedy sequential sphere exclusion (RDKit LeaderPicker semantics)
-kept_cross = exclude_similar(fps, fps[:2], threshold=0.7)           # supports strict=True & return_mask=True
-kept_diverse = sphere_exclude(fps, threshold=0.7)                   # pairwise T < 0.7, maximal coverage
+kept_cross = exclude_similar(smiles, smiles[:2], threshold=0.7)     # supports strict=True & return_mask=True
+kept_diverse = sphere_exclude(smiles, threshold=0.7)                # pairwise T < 0.7, maximal coverage
 ```
 
-Batch variants (`tanimoto_pairwise_batch`, `all_pairs_tanimoto`, `index.batch_threshold_search`, `index.batch_topk_search`, `index.batch_has_match`, `index.all_pairs_threshold`, `exclude_similar`, `sphere_exclude`) accept `threads=0` (auto multi-thread) or `threads=1`, and bulk/all-pairs functions accept an optional pre-allocated `out=` `float64` buffer for zero-allocation reuse.
+`morgan_fingerprints` also accepts `FastMol`, RDKit `Chem.Mol`, `return_stats=True`, `backend="algo"|"opt"|"auto"`, and `threads=0|1` (plus `morgan_fingerprint_from_graph` for direct molecular graph arrays). Batch Tanimoto/exclusion variants (`tanimoto_pairwise_batch`, `all_pairs_tanimoto`, `index.batch_threshold_search`, `index.batch_topk_search`, `index.batch_has_match`, `index.all_pairs_threshold`, `exclude_similar`, `sphere_exclude`) accept `threads=0` (auto multi-thread) or `threads=1`, and bulk/all-pairs functions accept an optional pre-allocated `out=` `float64` buffer for zero-allocation reuse.
+
+### Native Morgan/ECFP & End-to-End SMILES Benchmarks (vs RDKit)
+
+The native SMILES → Morgan/ECFP pipeline pairs a zero-allocation Rust SMILES + RDKit-aromaticity parser (`rust/src/smiles.rs`), Lean-4-verified $O(V+E)$ Tarjan non-bridge ring detection (`ApproxMces/MorganRing.lean`), and Lean-4-verified `u64`/`u128` bitmask-neighborhood Morgan rounds with direct packed-word & index-permutation fusion (`ApproxMces/MorganFingerprint.lean`, `rust/src/morgan.rs`). Any exotic SMILES outside the verified fast path safely falls back per molecule to RDKit (`0` silent mismatches).
+
+Measured on a 2C/4T AMD EPYC 9B45 against RDKit `2026.09.3` (`MolFromSmiles + GetMorganGenerator(radius=2, fpSize=2048)` + `BulkTanimotoSimilarity` / `LeaderPicker`; `benchmarks/morgan_e2e_results.json`, **93/93 checks passed**, **100.0% native Rust (`fallback=0`)** across all drug-like corpora):
+
+| End-to-End SMILES Workload (2048-bit, `r=2`) | RDKit Baseline | Pure Algo (`algo`, 1T) | Optimized (`opt`, 1T) | Optimized (`opt`, MT) |
+|---|---:|---:|---:|---:|
+| **SMILES → Morgan FP** (`10k` unique drug-like) | `1,605.2 ms` (`160.5 µs/mol`) | `60.70 ms` (**26.4×**) | `40.14 ms` (**40.0×**) | `13.54 ms` (`1.35 µs/mol`, **118.5×**; **122.9×** packed) |
+| **SMILES → Morgan FP** (`50k` SMILES) | `5,480.7 ms` (`109.6 µs/mol`) | — | `197.0 ms` (**27.8×**) | `67.11 ms` (`1.34 µs/mol`, **81.7×**; ~745k mol/s) |
+| **SMILES → All-Pairs** (`1.5k` unique, **1,124,250 pairs**) | `287.33 ms` (`221.2` FP + `66.2` Tani) | `14.06 ms` (**20.4×**) | `8.69 ms` (**33.0×**) | `4.20 ms` (**68.4×**; FP `1.96 ms` = **112.7×**) |
+| **Streaming SMILES `exclude_similar`** (`R=10k` indexed, `Q=500`, `τ=0.50 / 0.70 / 0.85`) | `380.9 / 392.5 / 427.8 ms` | `4.03 / 4.04 / 3.93 ms` (**94.5× / 97.1× / 109.0×**) | `3.34 / 2.99 / 2.91 ms` (**114.0× / 131.2× / 147.2×**) | `1.18 / 1.12 / 1.10 ms` (**324.1× / 351.3× / 388.0×**) |
+| **One-Shot SMILES `exclude_similar`** (`R=10k, Q=500`, raw SMILES) | `1,577–1,624 ms` | — | — | `35.9–36.0 ms` (**43.8×–45.1×**) |
+| **One-Shot SMILES `sphere_exclude`** (`10k` unique vs `LeaderPicker`, `τ=0.50 / 0.70 / 0.85`) | `1.26 / 1.61 / 2.70 s` | `94.0 / 90.4 / 88.0 ms` (**13.4× / 17.8× / 30.7×**) | `50.3 / 54.1 / 67.5 ms` (**25.1× / 29.8× / 40.0×**) | `23.9 / 29.1 / 55.9 ms` (**52.9× / 55.4× / 48.4×**) |
+
+- **Explicit ≥ 1,000,000-pair 0-ULP RDKit parity verification**: Independently audited across **`0 / 1,124,250`** upper-triangle pairs (`1,500` unique drug-like SMILES, 25–30% non-canonical, `100.0%` native Rust), **`0 / 1,279,200`** upper-triangle / **`0 / 2,560,000`** full-matrix pairs (`1,600` unique drug-like + bridged-heterocycle SMILES), and **`0 / 1,000,000`** pairwise-batch pairs (`max_abs_err = 0.0`, bit-exact across `algo 1T`, `opt 1T`, and `opt MT`), plus **3,670** graph-isomorphism variants (random non-canonical SMILES, Kekule, explicit H/bonds, `AddHs`) and **2,500** adversarial & mutation fuzz cases (`0` silent mismatches).
 
 ### Tanimoto Benchmark Summary (vs RDKit)
 
@@ -202,15 +224,16 @@ Measured on a 2C/4T AMD EPYC 9B45 (AVX-512 `VPOPCNTDQ`) against idiomatic RDKit 
 ## Development & Verification
 
 ```bash
-# Run Rust unit, differential, and randomized stress tests (15 suites: MCES + Tanimoto + Exclusion)
+# Run Rust unit, differential, and randomized stress tests (35 suites: MCES + Tanimoto + Exclusion + SMILES + Morgan)
 cd rust && cargo test --release
 
-# Verify all 149 Lean 4 headline theorems (73 MCES + 76 Tanimoto) and kernel axioms
+# Verify all 188 Lean 4 headline theorems (73 MCES + 76 Tanimoto/Exclusion + 39 Morgan) and kernel axioms
 lake clean && lake build && lake env lean VerifyAxioms.lean
 
-# Reproduce the Tanimoto & Exclusion RDKit benchmark suites (use --mode full for full tables)
+# Reproduce the Tanimoto, Exclusion, and End-to-End Morgan/SMILES RDKit benchmark suites
 python benchmarks/bench_tanimoto.py --quick
 python benchmarks/bench_tanimoto_exclude.py
+python benchmarks/bench_morgan_e2e.py
 ```
 
 ## License
