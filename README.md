@@ -277,20 +277,32 @@ Measured on a 2C/4T AMD EPYC 9B45 on a real `1,000,000`-line `.smi` file (`68.83
 | **Sharded `Compact` Query** (`1M` mols, `\|E\|=100`, `τ=0.50 / 0.70 / 0.85`) | `93.0 / 57.3 / 30.2 ms` (`11.9%` read @ `0.85`) | **1,262× / 2,047× / 3,882×** | build `1.77 s` (`564k mol/s`) | `2.4–7.4 s` (80M) / `30–93 s` (1B) |
 | **In-Memory `TanimotoIndex.filter_library`** (`N=100k`, `\|E\|=10 / 100 / 500`, `τ=0.85`) | `0.023 / 0.163 / 0.868 ms` | **2,815× / 4,161× / 3,921×** | *(τ=0.70: **442× / 572× / 827×**)* | — |
 
+### Large-Scale Continuous Parity Verification (`3.50B` Live-RDKit Pairs)
+
+Beyond Lean 4 formal proofs, the full SMILES → Morgan → Tanimoto/Exclusion stack was continuously differentially verified bit-for-bit against live RDKit `2026.09.3` across **`3,499,258,505` (`3.50B`) pairs** (`benchmarks/verify_1b_parity.py`, `benchmarks/parity_1b_results.json`) with **`0` mismatches (`0 ULP`, `0 FN`, `0 FP`)**:
+
+| Verification Campaign | Molecules / Corpus | Pairs Verified | Engine Coverage | Mismatches |
+|---|---|---:|---|---:|
+| **Suite A — Exhaustive 0-ULP Float64 Tanimoto** (`verify_1b_parity.py`) | `50,000` canonical-unique valid SMILES (`30,185` canon, `12,450` random non-canon, `7,313` Kekule, `52` exotics; `97.54%` native Rust) | **`1,249,975,000`** *(all `50k×49,999/2` unordered pairs)* | `morgan_fingerprints` (`r=1,2,3`), `TanimotoIndex.bulk_similarity` (`opt` 44.6× faster live + `5.05M` `algo_1t`), `threshold_search` (`600`), `topk_search` (`400`) | **`0`** (`max_abs_err = 0.0`, `0 ULP`) |
+| **Suite B — Billion-Scale Exclusion Parity** (`verify_1b_parity.py`) | `50,000` unique SMILES × `\|E\|=1,000` (`25` configs) | **`2,000,000,000`** | `filter_smiles_file` (`opt_mt`/`algo_1t`, `≥`/`>`, `τ=0.50/0.70/0.85`), 5-shard `ShardedTanimotoLibrary` (`full` & `compact`), `TanimotoIndex.filter_library`, `r=1/1024b` & `r=3/2048b` | **`0`** (`0 FN`, `0 FP`) |
+| **Red-Team Adversarial Chemistry Fuzz** (independent campaign) | `70,062` adversarial synthetic & mutated SMILES (`40,037` hard fused/bridged/spiro/charged/macrocycle/directional-`[H]` valid + `30,025` wild mutations) | **`249,283,505`** | `80.07M` float64 bulk pairs + `160.15M` streaming/sharded/in-memory exclusion pairs (`±1 ULP`) + `4.06M` `sphere_exclude` vs `LeaderPicker` + `5.00M` regression | **`0`** (`0 FALSE_OK`, `0 FALSE_INV`, `0 FN`, `0 FP`) |
+| **Combined Live-RDKit Total** | — | **`3,499,258,505`** | All engines (`algo` 1T & `opt` MT) | **`0`** |
+
 ## Development & Verification
 
 ```bash
-# Run Rust unit, differential, and randomized stress tests (48 suites: MCES + Tanimoto + Exclusion + SMILES + Morgan + Scale)
+# Run Rust unit, differential, and randomized stress tests (49 suites: MCES + Tanimoto + Exclusion + SMILES + Morgan + Scale)
 cd rust && cargo test --release
 
 # Verify all 208 Lean 4 headline theorems (73 MCES + 76 Tanimoto/Exclusion + 39 Morgan + 20 MorganProgressive) and kernel axioms
 lake clean && lake build && lake env lean VerifyAxioms.lean
 
-# Reproduce the Tanimoto, Exclusion, End-to-End Morgan/SMILES, and Billion-Scale RDKit benchmark suites
+# Reproduce the Tanimoto, Exclusion, End-to-End Morgan/SMILES, Billion-Scale, and 3.25B-Pair Parity RDKit suites
 python benchmarks/bench_tanimoto.py --quick
 python benchmarks/bench_tanimoto_exclude.py
 python benchmarks/bench_morgan_e2e.py
 python benchmarks/bench_scale_exclude.py
+python benchmarks/verify_1b_parity.py
 ```
 
 ## License

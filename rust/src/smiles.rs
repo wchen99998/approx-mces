@@ -724,10 +724,16 @@ fn parse_smiles_core(
                     {
                         true
                     } else if (rb.flags & BFLAG_DIRECTIONAL) != 0 {
-                        // RDKit RemoveHs transfers bond direction from [H]/X to another single
-                        // bond on X if one exists; if X has NO other single bond (e.g. [H]/N=C/C),
-                        // RDKit retains [H] as an explicit graph atom!
+                        // RDKit RemoveHs only retains a directional [H] (bond `/` or `\`)
+                        // when neighbor `nbr` has degree 2 and its single other bond is
+                        // `BOND_DOUBLE` (e.g. `[H]/C=C`, `[H]/N=C/C`, `[H]/N=N`, `[H]/C=C=C`).
+                        // When `nbr` has no `BOND_DOUBLE` (`[H]/C`, `[H]/C#C`, `[H]/c1ccccc1`,
+                        // `c1cc[n](/[H])c1`) or `nbr_deg >= 3` with a heavy single bond or
+                        // multiple double bonds (`[H]/C(C)=C/C`, `[H]/S(=O)=O`), RDKit strips
+                        // `[H]`. When `nbr` has `BOND_DOUBLE` plus another unlabelled `[H]`
+                        // single bond (`[H]/C([H])=C/C`), delegate cleanly to RDKit.
                         let nbr_deg = scratch.adj_deg[nbr] as usize;
+                        let mut has_double = false;
                         let mut has_other_heavy_single = false;
                         let mut has_other_h_single = false;
                         for k in 0..nbr_deg {
@@ -736,7 +742,10 @@ fn parse_smiles_core(
                             if nb_bond == b_idx {
                                 continue;
                             }
-                            if scratch.raw_bonds[nb_bond].bond_type == BOND_SINGLE {
+                            let nbt = scratch.raw_bonds[nb_bond].bond_type;
+                            if nbt == BOND_DOUBLE {
+                                has_double = true;
+                            } else if nbt == BOND_SINGLE {
                                 let other_u = adj_nbr(ne) as usize;
                                 let other_a = scratch.raw_atoms[other_u];
                                 if other_a.atomic_num == 1
@@ -749,13 +758,17 @@ fn parse_smiles_core(
                                 }
                             }
                         }
-                        if has_other_heavy_single {
-                            false // RDKit transfers direction to heavy neighbor and strips [H]
+                        if !has_double {
+                            false
+                        } else if nbr_deg == 2 {
+                            true
+                        } else if has_other_heavy_single {
+                            false
                         } else if has_other_h_single {
                             // e.g. [H]/C([H])=C/C (redundant stereo on =CH2) -> delegate cleanly
                             return FastParseStatus::NeedsFallback;
                         } else {
-                            true // No other single bond on nbr -> RDKit keeps [H]
+                            false
                         }
                     } else {
                         false
@@ -855,6 +868,25 @@ fn parse_smiles_core(
         if (a.flags & FLAG_IS_METAL) != 0 {
             scratch.raw_atoms[v].implicit_hs = 0;
             continue;
+        }
+        // Delegate RDKit `MolOps::cleanUp` hypervalent oxo rewrites:
+        //  - I(=O)... (e.g. `I(=O)O -> [O-][I+]O`, `I(=O)(=O)[O-] -> [O-][I+2]([O-])[O-]`)
+        //  - Unsaturated P(=O)(=X) (e.g. `O=P1=CC=CC=C1 -> [O-][p+]1ccccc1`, `O=P(C)=CC -> CC=[P+](C)[O-]`)
+        // Normal phosphates/phosphonates/phosphine oxides (`O=P(X)(Y)Z`) have `bo_sum - adj_deg == 1`,
+        // so they bypass the loop with zero hot-path overhead.
+        if (a.atomic_num == 53 && scratch.bo_sum[v] > scratch.adj_deg[v])
+            || (a.atomic_num == 15 && scratch.bo_sum[v] >= scratch.adj_deg[v].saturating_add(2))
+        {
+            let deg = scratch.adj_deg[v] as usize;
+            for k in 0..deg {
+                let packed = scratch.adj[v][k];
+                let e = adj_bond(packed) as usize;
+                if scratch.raw_bonds[e].bond_type == BOND_DOUBLE
+                    && scratch.raw_atoms[adj_nbr(packed) as usize].atomic_num == 8
+                {
+                    return FastParseStatus::NeedsFallback;
+                }
+            }
         }
         let v_exp = scratch.bo_sum[v].saturating_add(a.explicit_hs);
         if (a.flags & FLAG_NO_IMPLICIT) == 0 {
@@ -1115,12 +1147,16 @@ fn parse_bracket_atom(smiles: &[u8], start: usize) -> (RawAtom, usize, ParseStat
 
     let mut isotope: u16 = 0;
     let mut has_iso_digits = false;
+    let iso_start = i;
     while i < len && smiles[i].is_ascii_digit() {
         has_iso_digits = true;
         isotope = isotope
             .saturating_mul(10)
             .saturating_add((smiles[i] - b'0') as u16);
         i += 1;
+    }
+    if i - iso_start >= 2 && smiles[iso_start] == b'0' {
+        return (dummy, i, ParseStatus::Invalid);
     }
     if i >= len {
         return (dummy, i, ParseStatus::Invalid);
@@ -1218,12 +1254,16 @@ fn parse_bracket_atom(smiles: &[u8], start: usize) -> (RawAtom, usize, ParseStat
     if i < len && smiles[i] == b'H' {
         i += 1;
         if i < len && smiles[i].is_ascii_digit() {
+            let h_start = i;
             let mut h_val: u16 = 0;
             while i < len && smiles[i].is_ascii_digit() {
                 h_val = h_val
                     .saturating_mul(10)
                     .saturating_add((smiles[i] - b'0') as u16);
                 i += 1;
+            }
+            if i - h_start >= 2 && smiles[h_start] == b'0' {
+                return (dummy, i, ParseStatus::Invalid);
             }
             if h_val > 9 {
                 return (dummy, i, ParseStatus::NeedsFallback);
@@ -1240,6 +1280,7 @@ fn parse_bracket_atom(smiles: &[u8], start: usize) -> (RawAtom, usize, ParseStat
         let ch = smiles[i];
         i += 1;
         if i < len && smiles[i].is_ascii_digit() {
+            let c_start = i;
             let mut mag: i16 = 0;
             while i < len && smiles[i].is_ascii_digit() {
                 mag = mag
@@ -1247,30 +1288,44 @@ fn parse_bracket_atom(smiles: &[u8], start: usize) -> (RawAtom, usize, ParseStat
                     .saturating_add((smiles[i] - b'0') as i16);
                 i += 1;
             }
+            if i - c_start >= 2 && smiles[c_start] == b'0' {
+                return (dummy, i, ParseStatus::Invalid);
+            }
             if mag > 8 {
                 return (dummy, i, ParseStatus::NeedsFallback);
             }
             formal_charge = (mag as i8) * sign;
+        } else if i < len && smiles[i] == ch {
+            // RDKit only accepts `+`, `++`, `-`, `--` (not `+++`/`---`); a 3rd sign
+            // fails the closing `]` check below as `Invalid`.
+            i += 1;
+            formal_charge = 2 * sign;
         } else {
-            let mut mag: i8 = 1;
-            while i < len && smiles[i] == ch {
-                mag = mag.saturating_add(1);
-                if mag > 8 {
-                    return (dummy, i, ParseStatus::NeedsFallback);
-                }
-                i += 1;
-            }
-            formal_charge = mag * sign;
+            formal_charge = sign;
         }
     }
 
+    let mut map_overflow = false;
     if i < len && smiles[i] == b':' {
         i += 1;
         if i >= len || !smiles[i].is_ascii_digit() {
             return (dummy, i, ParseStatus::Invalid);
         }
+        let m_start = i;
+        let mut map_val: u64 = 0;
         while i < len && smiles[i].is_ascii_digit() {
+            map_val = map_val
+                .saturating_mul(10)
+                .saturating_add((smiles[i] - b'0') as u64);
             i += 1;
+        }
+        if i - m_start >= 2 && smiles[m_start] == b'0' {
+            return (dummy, i, ParseStatus::Invalid);
+        }
+        // RDKit's SMILES lexer checks `val >= INT_MAX / 10` (`214_748_364`) before
+        // shifting the 10th digit, so `2_147_483_639` is the exact max accepted map.
+        if map_val > 2_147_483_639 {
+            map_overflow = true;
         }
     }
 
@@ -1278,6 +1333,9 @@ fn parse_bracket_atom(smiles: &[u8], start: usize) -> (RawAtom, usize, ParseStat
         return (dummy, i, ParseStatus::Invalid);
     }
     i += 1;
+    if map_overflow {
+        return (dummy, i, ParseStatus::NeedsFallback);
+    }
 
     let mut flags = FLAG_NO_IMPLICIT;
     if is_arom {
@@ -1590,6 +1648,20 @@ fn outer_electrons(z: u16) -> u8 {
         9 | 17 | 35 | 53 => 7,
         _ => 0,
     }
+}
+
+/// Exact RDKit `PeriodicTable::moreElectroNegative(nbr_z, atom_z)`:
+/// returns `Some(true)` iff `nbr_z` has strictly more outer electrons than `atom_z`,
+/// or the same outer electrons with a strictly smaller atomic number (higher period).
+/// Returns `None` for elements outside the supported valence table.
+#[inline]
+fn more_electronegative(nbr_z: u16, atom_z: u16) -> Option<bool> {
+    let nbr_outer = outer_electrons(nbr_z);
+    let atom_outer = outer_electrons(atom_z);
+    if nbr_outer == 0 || atom_outer == 0 {
+        return None;
+    }
+    Some(nbr_outer > atom_outer || (nbr_outer == atom_outer && nbr_z < atom_z))
 }
 
 // =============================================================================
@@ -2313,10 +2385,11 @@ fn count_atom_elecs_rdkit(
 
     if n_ring_double == 0 && n_ring_triple == 0 && n_exo_double == 0 {
         let pi = match (z, chg, total_val) {
-            (6, -1, 3) => 2,
-            (6, 1, 3) => 0,
-            (7, 0, 3) | (7, -1, 2) => 2,
-            (8, 0, 2) | (16, 0, 2) => {
+            (5, 1, 2) => 0,
+            (6 | 14, -1, 3) => 2,
+            (6 | 14, 1, 3) => 0,
+            (7 | 15, 0, 3) | (7 | 15, -1, 2) => 2,
+            (8 | 16, 0, 2) => {
                 // RDKit AROMATICITY_RDKIT: neutral 2-coord O/S only contribute 2 pi electrons
                 // if their smallest ring in the full molecular graph has size <= 8.
                 let ok_ring8 = if blk_v_cnt <= 8 {
@@ -2328,9 +2401,8 @@ fn count_atom_elecs_rdkit(
                 };
                 if ok_ring8 { 2 } else { -1 }
             }
-            (8, 1, 3) | (16, 1, 3) => 2,
+            (8 | 16, 1, 3) => 2,
             (34 | 52, 0, 2) | (34 | 52, 1, 3) => 2,
-            (15, 0, 3) | (15, -1, 2) => 2,
             _ => -1,
         };
         return Ok(pi);
@@ -2338,9 +2410,9 @@ fn count_atom_elecs_rdkit(
 
     if (n_ring_double == 1 && n_ring_triple == 0) || (n_ring_triple == 1 && n_ring_double == 0) {
         let pi = match (z, chg, total_val) {
-            (6, 0, 4) | (14, 0, 4) => 1,
-            (7, 0, 3) | (7, 1, 4) => 1,
-            (15, 0, 3) | (15, 1, 4) => 1,
+            (6 | 14, 0, 4) | (6 | 14, -1, 3) => 1,
+            (6 | 14, 1, 3) => 2,
+            (7 | 15, 0, 3) | (7 | 15, 1, 4) => 1,
             (8 | 16 | 34 | 52, 1, 3) => 1,
             (5, 0, 3) | (5, -1, 4) => 1,
             _ => -1,
@@ -2349,23 +2421,15 @@ fn count_atom_elecs_rdkit(
     }
 
     if n_exo_double == 1 && n_ring_double == 0 && n_ring_triple == 0 {
-        let nbr_outer = outer_electrons(exo_double_nbr_z);
         match (z, chg, total_val) {
-            (6, 0, 4) if total_deg == 3 => {
-                if nbr_outer > 4 {
-                    return Ok(0);
-                } else {
-                    return Ok(1);
+            (5, -1, 4) | (6 | 14, 0, 4) | (7 | 15, 1, 4) if total_deg == 3 => {
+                match more_electronegative(exo_double_nbr_z, z) {
+                    Some(true) => return Ok(0),
+                    Some(false) => return Ok(1),
+                    None => return Err(()),
                 }
             }
-            (7, 1, 4) if total_deg == 3 => {
-                if nbr_outer > 5 {
-                    return Ok(0);
-                } else {
-                    return Ok(-1);
-                }
-            }
-            (16 | 15, 0, _) => return Ok(-1),
+            (15 | 16 | 34 | 52, 0, _) | (16, 1, _) => return Ok(-1),
             _ => return Err(()),
         }
     }
@@ -3627,5 +3691,147 @@ mod tests {
         assert_eq!(extract_smiles_from_line(b"\"\",mol1", 0, Some(b',')), b"");
         assert_eq!(extract_smiles_from_line(b"\"CCO,mol1", 0, Some(b',')), b"\"CCO");
         assert_eq!(extract_smiles_from_line(b"", 0, Some(b',')), b"");
+    }
+
+    #[test]
+    fn test_redteam_adversarial_regressions() {
+        // Bug 1: Leading-zero multi-digit integers and >2 repeated charge signs in brackets -> Invalid
+        for bad in [
+            "[CH01]",
+            "[CH02]",
+            "[CH00]",
+            "[BH02-]",
+            "B1[BH02-]-[C+]=[O+]1",
+            "[FeH01]",
+            "[Fe+02]",
+            "[O-01]",
+            "[C+00]",
+            "[C-00]",
+            "[C:01]",
+            "[C:00]",
+            "[C:010]",
+            "[013C]",
+            "[00C]",
+            "[01C]",
+            "[Fe+++]",
+            "[Al+++]",
+            "[C+++]",
+            "[O---]",
+        ] {
+            assert_eq!(parse(bad).0, ParseStatus::Invalid, "expected Invalid for {bad}");
+        }
+        // Single-digit 0s and valid ++ remain Ok; >9 H / >8 charge / -2 non-metal / >2_147_483_639 atom-map -> NeedsFallback
+        for ok in [
+            "[CH0]",
+            "[C+0]",
+            "[C-0]",
+            "[C:0]",
+            "[0C]",
+            "[Fe++]",
+            "[Mg++]",
+            "[C:1000000000]",
+            "[C:2147483639]",
+        ] {
+            assert_eq!(parse(ok).0, ParseStatus::Ok, "expected Ok for {ok}");
+        }
+        for fb in [
+            "[O--]",
+            "[FeH10]",
+            "[CH10]",
+            "[C+10]",
+            "[C:2147483640]",
+            "[C:2147483647]",
+            "[cH:2147483640]1ccccc1",
+            "[C:10000000000]",
+        ] {
+            assert_eq!(parse(fb).0, ParseStatus::NeedsFallback, "expected NeedsFallback for {fb}");
+        }
+
+        // Bug 2: RDKit cleanUp hypervalent I(=O) and unsaturated P(=O) -> NeedsFallback
+        for fb in [
+            "I(=O)O",
+            "I(=O)(=O)O",
+            "I(=O)[O-]",
+            "I(=O)(=O)[O-]",
+            "OI(=O)(=O)=O",
+            "[I](=O)O",
+            "O=P1=CC=CC=C1",
+            "O=P(C)=CC",
+            "O=P(C)=NC",
+            "O=P1=NC=CC=C1",
+            "O=P1=CCC1",
+        ] {
+            assert_eq!(parse(fb).0, ParseStatus::NeedsFallback, "expected cleanUp fb for {fb}");
+        }
+        // Normal phosphates / phosphine oxides stay native Ok!
+        for ok in ["O=P(O)(O)O", "O=P(C)(C)C", "O=P(O)(O)[O-]", "O=P(O)O"] {
+            assert_eq!(parse(ok).0, ParseStatus::Ok, "expected normal P Ok for {ok}");
+        }
+
+        // Bug 3: Charged C/Si/B aromaticity pi-electron counts in count_atom_elecs_rdkit
+        let arom_cases = [
+            ("[SiH-]1C=CC=C1", 5usize),
+            ("[SiH+]1C=CC=CC=C1", 7),
+            ("[C-]1=CC=CC=C1", 6),
+            ("[Si-]1=CC=CC=C1", 6),
+            ("[C+]1=C[C+]=C1", 4),
+            ("[Si+]1=C[Si+]=C1", 4),
+            ("O=C1[C+]=C[C+]=C1", 5),
+            ("C=[N+]1C=C[C+]=C1", 5),
+            ("C=[N+]1C=C[Si+]=C1", 5),
+            ("[B+]1C=C1", 3),
+            ("[B+]1C=CC=CC=C1", 7),
+        ];
+        for (smi, exp_na) in arom_cases {
+            let (st, m) = parse(smi);
+            assert_eq!(st, ParseStatus::Ok, "expected Ok for {smi}");
+            let na = m.atoms.iter().filter(|a| a.is_aromatic).count();
+            assert_eq!(na, exp_na, "arom atom count mismatch for {smi}");
+        }
+
+        // Bug 4: Exocyclic double-bond moreElectroNegative rule for [N+]=X, [P+]=X, [Si]=X, [B-]=X, C=X
+        let exo_cases = [
+            ("C=[N+]1C=C[N+](=C)C=C1", 6usize),
+            ("C=[N+]1[C+]=C[O+]=P1", 5),
+            ("C=[P+]1C=C[P+](=C)C=C1", 6),
+            ("N=[P+]1C=C1", 3),
+            ("C=[Si]1C=C1", 3),
+            ("C=[B-]1C=C1", 3),
+            ("[SiH2]=C1C(=C)C(=O)1", 3),
+            ("[SiH2]=C1C=C1", 0),
+        ];
+        for (smi, exp_na) in exo_cases {
+            let (st, m) = parse(smi);
+            assert_eq!(st, ParseStatus::Ok, "expected Ok for exo case {smi}");
+            let na = m.atoms.iter().filter(|a| a.is_aromatic).count();
+            assert_eq!(na, exp_na, "exo arom atom count mismatch for {smi}");
+        }
+
+        // Bug 5: Stage 2 RemoveHs directional [H] only kept when nbr_deg == 2 && other bond is DOUBLE
+        for (smi, exp_atoms) in [
+            ("[H]/C", 1usize),
+            ("[H]\\C", 1),
+            ("[H]/C#C", 2),
+            ("[H]/C#CC", 3),
+            ("c1cc[n](/[H])c1", 5),
+            ("c1ccc(/[H])cc1", 6),
+            ("[H]/c1ccccc1", 6),
+            ("[H]/S(=O)=O", 3),
+            ("[H]/S(=O)=C", 3),
+            ("[H]/C(C)=C/C", 4),
+            ("[H]/C([2H])=C/C", 4), // [H] stripped, [2H] kept
+            ("[H]/C=C", 3),         // kept!
+            ("[H]/C=C/C", 4),       // kept!
+            ("[H]/N=C", 3),         // kept!
+            ("[H]/N=C/C", 4),       // kept!
+            ("[H]/N=N", 3),         // kept!
+            ("[H]/N=N/[H]", 4),     // both kept!
+            ("[H]/C=C=C", 4),       // kept!
+            ("[H]/[CH]=C/C", 4),    // kept!
+        ] {
+            let (st, m) = parse(smi);
+            assert_eq!(st, ParseStatus::Ok, "expected Ok for directional H {smi}");
+            assert_eq!(m.atoms.len(), exp_atoms, "atom count mismatch for {smi}");
+        }
     }
 }
